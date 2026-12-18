@@ -581,27 +581,27 @@ impl Transports {
                                     .is_none();
                             return;
                         };
-                        let (parameters, body, name, generator): (
+                        let (parameters, body, expression_body, name, generator): (
                             &oxc_ast::ast::FormalParameters<'a>,
                             Option<&oxc_ast::ast::FunctionBody<'a>>,
+                            Option<&Expression<'a>>,
                             Option<&str>,
                             bool,
                         ) = match function {
                             Expression::FunctionExpression(function) => (
                                 &function.params,
                                 function.body.as_ref().map(|body| body.as_ref()),
+                                None,
                                 function.id.as_ref().map(|id| id.name.as_str()),
                                 function.generator,
                             ),
-                            Expression::ArrowFunctionExpression(function) => {
-                                let body = match &function.body {
-                                    oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
-                                        Some(body.as_ref())
-                                    }
-                                    _ => None,
-                                };
-                                (&function.params, body, None, false)
-                            }
+                            Expression::ArrowFunctionExpression(function) => (
+                                &function.params,
+                                function.get_function_body(),
+                                function.get_expression(),
+                                None,
+                                false,
+                            ),
                             _ => return,
                         };
                         let outer = self.shadowed.clone();
@@ -631,10 +631,14 @@ impl Transports {
                             );
                         }
                         self.visit_formal_parameters(parameters);
-                        if !generator && let Some(body) = body {
-                            self.shadowed
-                                .extend(wa_oxc::function_body_bindings(body, self.mode));
-                            self.visit_function_body(body);
+                        if !generator {
+                            if let Some(body) = body {
+                                self.shadowed
+                                    .extend(wa_oxc::function_body_bindings(body, self.mode));
+                                self.visit_function_body(body);
+                            } else if let Some(expression) = expression_body {
+                                self.visit_expression(expression);
+                            }
                         }
                         self.shadowed = outer;
                         self.mode = outer_mode;
@@ -1147,6 +1151,16 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn an_expression_bodied_iife_rebinding_a_transport_hides_the_old_helper() {
+        let source = r#"__d("Wrapper",[],function(t,n,r,o,a,i,l){function send(op,vars){return o("Relay").fetchQuery(op,vars)} (()=>send=changed)(); l.arbitraryName=send;});"#;
+        let definitions = wa_transform::extract_module_definitions(source);
+        assert!(
+            Transports::build(source, &definitions).0.is_empty(),
+            "the rebound name no longer reaches the fetchQuery helper"
+        );
     }
 }
 

@@ -4394,7 +4394,7 @@ fn shadowed_case_tests(cases: &oxc_allocator::Vec<'_, oxc_ast::ast::SwitchCase<'
 /// shadows nothing.
 fn literal_case_key(e: &Expression<'_>) -> Option<String> {
     match e {
-        Expression::StringLiteral(l) => Some(format!("s{}", l.value.as_str().unwrap_or_default())),
+        Expression::StringLiteral(l) => Some(format!("s{}", l.value.as_str()?)),
         Expression::NumericLiteral(l) => Some(format!("n{}", l.value)),
         Expression::BooleanLiteral(l) => Some(format!("b{}", l.value)),
         Expression::NullLiteral(_) => Some("null".to_string()),
@@ -5193,12 +5193,18 @@ fn pattern_binding_throws(
                             Some(&op.value),
                             undefined_is_the_global,
                         ),
-                        // A concise method's value is the function itself, which no
-                        // pattern here can take apart, so it throws nothing.
+                        // A concise method's value is the function itself. An
+                        // object pattern over it binds properties the function
+                        // does not have, but an array pattern cannot take a
+                        // function apart at all and throws before the body runs.
                         OwnedProperty::Method(m)
                             if m.kind == oxc_ast::ast::ObjectMethodKind::Method =>
                         {
-                            false
+                            let mut pat = &prop.value;
+                            while let BP::AssignmentPattern(inner) = pat {
+                                pat = &inner.left;
+                            }
+                            matches!(pat, BP::ArrayPattern(_))
                         }
                         // A getter supplies the value by RUNNING, and what it hands back is
                         // unreadable — the pair matters, because `{ get x(){…}, set x(v){} }`
@@ -11597,6 +11603,37 @@ mod tests {
                 .map(|c| c.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()),
             Some(vec!["type"]),
         );
+    }
+
+    #[test]
+    fn an_array_pattern_over_a_concise_method_throws_before_the_body() {
+        // A concise method is a function, and an array pattern cannot take a
+        // function apart. The binding throws before the body runs, while an
+        // object pattern over the same value binds properties it does not have.
+        let alloc = Allocator::default();
+        for (params, throws) in [("({m: []})", true), ("({m: {}})", false)] {
+            let code = format!("(function{params}{{}})({{ m(){{}} }});");
+            let ret = wa_oxc::parse_cjs(&alloc, &code);
+            let oxc_ast::ast::Statement::ExpressionStatement(stmt) = &ret.program.body[0] else {
+                panic!("expected a call statement in {code}");
+            };
+            let oxc_ast::ast::Expression::CallExpression(call) = &stmt.expression else {
+                panic!("expected a call in {code}");
+            };
+            let oxc_ast::ast::Expression::ParenthesizedExpression(p) = &call.callee else {
+                panic!("expected a parenthesized callee in {code}");
+            };
+            let oxc_ast::ast::Expression::FunctionExpression(f) = &p.expression else {
+                panic!("expected a function callee in {code}");
+            };
+            let pat = &f.params.items[0].pattern;
+            let arg = call.arguments[0].as_expression().expect("object argument");
+            assert_eq!(
+                pattern_binding_throws(pat, Some(arg), true),
+                throws,
+                "{code}"
+            );
+        }
     }
 
     #[test]

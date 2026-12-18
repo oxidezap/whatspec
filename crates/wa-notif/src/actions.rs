@@ -4073,21 +4073,27 @@ impl<'a> Visit<'a> for WriteNames<'_> {
             }
             return;
         };
-        let (parameters, body, name, generator): (
+        let (parameters, body, expression_body, name, generator): (
             &oxc_ast::ast::FormalParameters<'a>,
             Option<&oxc_ast::ast::FunctionBody<'a>>,
+            Option<&Expression<'a>>,
             Option<&str>,
             bool,
         ) = match function {
             Expression::FunctionExpression(function) => (
                 &function.params,
                 function.body.as_ref().map(|body| body.as_ref()),
+                None,
                 function.id.as_ref().map(|id| id.name.as_str()),
                 function.generator,
             ),
-            Expression::ArrowFunctionExpression(function) => {
-                (&function.params, function.get_function_body(), None, false)
-            }
+            Expression::ArrowFunctionExpression(function) => (
+                &function.params,
+                function.get_function_body(),
+                function.get_expression(),
+                None,
+                false,
+            ),
             _ => return,
         };
         let outer = self.shadowed.clone();
@@ -4117,10 +4123,14 @@ impl<'a> Visit<'a> for WriteNames<'_> {
             );
         }
         self.visit_formal_parameters(parameters);
-        if !generator && let Some(body) = body {
-            self.shadowed
-                .extend(wa_oxc::function_body_bindings(body, self.mode));
-            self.visit_function_body(body);
+        if !generator {
+            if let Some(body) = body {
+                self.shadowed
+                    .extend(wa_oxc::function_body_bindings(body, self.mode));
+                self.visit_function_body(body);
+            } else if let Some(expression) = expression_body {
+                self.visit_expression(expression);
+            }
         }
         self.shadowed = outer;
         self.mode = outer_mode;
@@ -4409,4 +4419,24 @@ fn render_rewritten(source: &str, span: oxc_span::Span, rewrites: &Rewrites, out
         cursor = rewrite.span.end;
     }
     output.push_str(&source[cursor as usize..span.end as usize]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expression_bodied_iife_arrow_writes_are_collected() {
+        let allocator = oxc_allocator::Allocator::default();
+        let parsed = wa_oxc::parse_cjs(
+            &allocator,
+            r#"var x = child.attrString("jid"); (() => x = changed)(); return {id: x}"#,
+        );
+        let mut writes = WriteNames::default();
+        writes.visit_program(&parsed.program);
+        assert!(
+            writes.names.contains("x"),
+            "the immediately called arrow rebinds x, so its earlier value cannot be trusted"
+        );
+    }
 }
