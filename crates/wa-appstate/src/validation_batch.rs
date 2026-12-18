@@ -206,16 +206,12 @@ fn operation_enum(source: &str) -> Result<(i32, i32, String), String> {
                 for property in &object.properties {
                     if let ObjectPropertyKind::ObjectProperty(property) = property
                         && let Some(key) = property.key.static_name()
+                        && let Some(key_str) = key.as_js_str().as_str()
                         && let Some(value) = wa_oxc::as_int(&property.value)
                         && let Ok(value) = i32::try_from(value)
                     {
                         if property.key.is_computed()
-                            || fields
-                                .insert(
-                                    key.as_js_str().as_str().unwrap_or_default().to_string(),
-                                    value,
-                                )
-                                .is_some()
+                            || fields.insert(key_str.to_string(), value).is_some()
                         {
                             unsupported = true;
                         }

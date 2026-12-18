@@ -406,7 +406,11 @@ impl Lower {
                 }
             }
             Expression::StringLiteral(s) => E::String {
-                value: s.value.as_str().unwrap_or_default().to_string(),
+                value: s
+                    .value
+                    .as_str()
+                    .ok_or_else(|| "lone-surrogate string literal".to_string())?
+                    .to_string(),
             },
             Expression::UnaryExpression(u)
                 if u.operator == U::Void

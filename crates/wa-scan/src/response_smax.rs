@@ -2357,12 +2357,10 @@ fn collect_exports(slice: &str) -> Vec<(String, String)> {
 fn push_export(a: &oxc_ast::ast::AssignmentExpression, out: &mut Vec<(String, String)>) {
     if let Some(m) = a.left.as_member_expression()
         && let Some(export) = m.static_property_name()
+        && let Some(export_str) = export.as_str()
         && let Some(local) = as_identifier(&a.right)
     {
-        out.push((
-            export.as_str().unwrap_or_default().to_string(),
-            local.to_string(),
-        ));
+        out.push((export_str.to_string(), local.to_string()));
     }
 }
 

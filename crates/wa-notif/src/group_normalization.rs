@@ -375,9 +375,12 @@ fn validate_expression(
                     return Err("spread in unlink grammar".into());
                 };
                 let key = property.key.static_name().ok_or("nonliteral object key")?;
+                let Some(key_str) = key.as_js_str().as_str() else {
+                    return Err("unqualified object property".into());
+                };
                 if property.key.is_computed()
-                    || key == "__proto__"
-                    || !keys.insert(key.as_js_str().as_str().unwrap_or_default().to_string())
+                    || key_str == "__proto__"
+                    || !keys.insert(key_str.to_string())
                 {
                     return Err("unqualified object property".into());
                 }
@@ -467,10 +470,13 @@ fn valid_groups(call: &oxc_ast::ast::CallExpression<'_>) -> bool {
         let Some(key) = p.key.static_name() else {
             return false;
         };
-        if key.as_js_str().as_str() != Some(["id", "subject", "subjectTime"][index]) {
+        let Some(key_str) = key.as_js_str().as_str() else {
+            return false;
+        };
+        if key_str != ["id", "subject", "subjectTime"][index] {
             return false;
         }
-        if !keys.insert(key.as_js_str().as_str().unwrap_or_default().to_string()) {
+        if !keys.insert(key_str.to_string()) {
             return false;
         }
         let mut value = &p.value;
@@ -677,9 +683,9 @@ fn evaluate(f: &Function<'_>, slices: &HashMap<&str, &str>) -> Result<GroupUnlin
             for p in &obj.properties {
                 if let ObjectPropertyKind::ObjectProperty(p) = p
                     && let Some(key) = p.key.static_name()
+                    && let Some(key_str) = key.as_js_str().as_str()
                 {
-                    self.values
-                        .insert(key.as_js_str().as_str().unwrap_or_default().to_string());
+                    self.values.insert(key_str.to_string());
                 }
             }
             walk::walk_object_expression(self, obj);

@@ -962,21 +962,19 @@ impl<'a> Visit<'a> for NamedResolver {
     fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {
         if let Some(m) = a.left.as_member_expression()
             && let Some(prop) = m.static_property_name()
+            && let Some(prop_str) = prop.as_str()
             && self.is_export_object(m.object())
         {
             if let Some(data) = enum_object(&a.right).and_then(parse_enum) {
                 // First write wins, but a SECOND write with a different body means the
                 // module publishes one name for two value sets and this pass cannot say
                 // which a consumer will see. Refusing beats picking.
-                match self.exports.get(prop.as_str().unwrap_or_default()) {
+                match self.exports.get(prop_str) {
                     Some(prev) if *prev != data => {
-                        self.conflicting
-                            .insert(prop.as_str().unwrap_or_default().to_string());
+                        self.conflicting.insert(prop_str.to_string());
                     }
                     _ => {
-                        self.exports
-                            .entry(prop.as_str().unwrap_or_default().to_string())
-                            .or_insert(data);
+                        self.exports.entry(prop_str.to_string()).or_insert(data);
                     }
                 }
             } else if prop.as_str() == Some("exports")
@@ -1003,10 +1001,7 @@ impl<'a> Visit<'a> for NamedResolver {
                 // i.OUT = e }` would otherwise export the module-local `e`.
                 && !self.param_shadows(id)
             {
-                self.pending.push((
-                    prop.as_str().unwrap_or_default().to_string(),
-                    id.to_string(),
-                ));
+                self.pending.push((prop_str.to_string(), id.to_string()));
             }
         } else if a.left.get_identifier_name().is_none() && a.left.as_member_expression().is_none()
         {
@@ -1076,12 +1071,13 @@ impl<'a> Visit<'a> for Collector<'_> {
     fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {
         if let Some(m) = a.left.as_member_expression()
             && let Some(prop) = m.static_property_name()
+            && let Some(prop_str) = prop.as_str()
         {
             // `obj.exports = …` is the module's default export → name by module.
-            let export_name = if prop.as_str() == Some("exports") {
+            let export_name = if prop_str == "exports" {
                 self.module.to_string()
             } else {
-                prop.as_str().unwrap_or_default().to_string()
+                prop_str.to_string()
             };
             if let Some(obj) = collector_enum_object(&a.right, self.module) {
                 if let Some(data) = parse_enum(obj) {
@@ -1089,7 +1085,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                 }
             } else if let Some(id) = as_identifier(&a.right) {
                 self.pending.push((export_name, id.to_string()));
-            } else if prop.as_str() == Some("exports") {
+            } else if prop_str == "exports" {
                 // `obj.exports = { Name: <enum|local>, … }` — a named bag.
                 if let Some(o) = as_object(&a.right) {
                     self.collect_export_bag(o);

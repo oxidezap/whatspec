@@ -569,10 +569,10 @@ impl<'a> Visit<'a> for ModuleScanner<'_> {
             && let Some(prop) = m.static_property_name()
             && prop != "__esModule"
             && prop != "prototype"
+            && let Some(prop_str) = prop.as_str()
         {
-            self.exports
-                .push(prop.as_str().unwrap_or_default().to_string());
-            export = Some(prop.as_str().unwrap_or_default().to_string());
+            self.exports.push(prop_str.to_string());
+            export = Some(prop_str.to_string());
         }
         // Tag iq calls inside `e.<name> = …` with `<name>`; restore on exit so
         // nested assignments don't leak their name to siblings.

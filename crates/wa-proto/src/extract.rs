@@ -780,9 +780,9 @@ impl<'a> Visit<'a> for IdentCollector {
             && prop != PROP_INTERNAL_SPEC
             && prop != PROP_INTERNAL_DEFAULTS
             && prop != PROP_NAME
+            && let Some(prop_str) = prop.as_str()
         {
-            self.names
-                .push(rename(prop.as_str().unwrap_or_default()).to_string());
+            self.names.push(rename(prop_str).to_string());
         }
         walk::walk_assignment_expression(self, n);
     }
@@ -860,12 +860,11 @@ impl<'a> Visit<'a> for AliasMatchCollector {
             .left
             .as_member_expression()
             .and_then(|m| m.static_property_name())
+            && let Some(prop_str) = prop.as_str()
             && let Some(right) = as_identifier(&n.right)
         {
-            self.matches.push((
-                rename(prop.as_str().unwrap_or_default()).to_string(),
-                right.to_string(),
-            ));
+            self.matches
+                .push((rename(prop_str).to_string(), right.to_string()));
         }
         walk::walk_assignment_expression(self, n);
     }

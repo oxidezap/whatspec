@@ -276,7 +276,7 @@ impl<'a> Visit<'a> for SiteVisitor<'_> {
             let declared_in = binding_name(&base).and_then(|n| self.resolve(n));
             self.writes.push(RawWrite {
                 binding: base,
-                field: Some(field.as_str().unwrap_or_default().to_string()),
+                field: field.as_str().map(str::to_string),
                 value,
                 start: a.span.start,
                 scope: self.scope_chain(),

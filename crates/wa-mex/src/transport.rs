@@ -671,7 +671,8 @@ impl Transports {
                             && let Some(receiver) = member.object().get_identifier_reference()
                             && self.receivers.contains(receiver.name.as_str())
                             && !self.shadowed.contains(receiver.name.as_str())
-                            && let Some(name) = member.static_property_name()
+                            && let Some(name) =
+                                member.static_property_name().and_then(|n| n.as_str())
                         {
                             let local = as_identifier(&assignment.right)
                                 .filter(|_| {
@@ -681,7 +682,7 @@ impl Transports {
                                 .filter(|name| !self.shadowed.contains(*name))
                                 .map(str::to_string);
                             self.exports
-                                .entry(name.as_str().unwrap_or_default().to_string())
+                                .entry(name.to_string())
                                 .and_modify(|previous| {
                                     if *previous != local {
                                         *previous = None;

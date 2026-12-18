@@ -140,7 +140,9 @@ pub fn as_object<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b ObjectExpression<'
 pub fn property_key_name<'b, 'a>(key: &'b PropertyKey<'a>) -> Option<&'b str> {
     match key {
         PropertyKey::StaticIdentifier(k) => Some(k.name.as_str()),
-        PropertyKey::StringLiteral(k) => Some(k.value.as_str()?),
+        PropertyKey::StringLiteral(k) | PropertyKey::StaticStringLiteral(k) => {
+            Some(k.value.as_str()?)
+        }
         _ => None,
     }
 }

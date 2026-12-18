@@ -338,11 +338,10 @@ impl<'a> Visit<'a> for ConstCollector {
             let found = string_const_object(&a.right)
                 .map(Export::Inline)
                 .or_else(|| as_identifier(&a.right).map(|id| Export::Local(id.to_string())));
-            if let Some(export) = found {
-                match self
-                    .exports
-                    .entry(prop.as_str().unwrap_or_default().to_string())
-                {
+            if let Some(export) = found
+                && let Some(prop_str) = prop.as_str()
+            {
+                match self.exports.entry(prop_str.to_string()) {
                     std::collections::hash_map::Entry::Vacant(e) => {
                         e.insert(Some(export));
                     }

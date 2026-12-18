@@ -1057,7 +1057,9 @@ fn accessor_pairs(object: &ObjectExpression) -> Vec<bool> {
 fn static_key(key: &PropertyKey) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
-        PropertyKey::StringLiteral(s) => Some(s.value.as_str()?.to_string()),
+        PropertyKey::StringLiteral(s) | PropertyKey::StaticStringLiteral(s) => {
+            Some(s.value.as_str()?.to_string())
+        }
         _ => None,
     }
 }
@@ -3019,9 +3021,26 @@ impl<'a> Visit<'a> for CallSiteCollector<'_> {
         self.bind_params(&func.params);
         self.suspends = invoked && func.r#async;
         let outer = std::mem::take(&mut self.suspend_on_await);
-        match invoked {
-            true => walk::walk_arrow_function_expression(self, func),
-            false => self.read_until_it_settles(|v| walk::walk_arrow_function_expression(v, func)),
+        match (invoked, func.get_function_body(), func.get_expression()) {
+            (true, None, Some(expression)) if self.suspends => {
+                // An expression body never reaches `visit_statements`, where
+                // the suspension split lives. Walk it under that split: writes
+                // before the first `await` stand, writes after it join as a
+                // branch, exactly as a statement list would.
+                walk::walk_formal_parameters(self, &func.params);
+                self.suspend_on_await = true;
+                self.visit_expression(expression);
+                self.suspend_on_await = false;
+                let opened = std::mem::take(&mut self.suspended);
+                for _ in 0..opened {
+                    let exits = self.scopes.take_branch();
+                    self.scopes.join_all_arms(vec![exits], false);
+                }
+            }
+            (true, _, _) => walk::walk_arrow_function_expression(self, func),
+            (false, _, _) => {
+                self.read_until_it_settles(|v| walk::walk_arrow_function_expression(v, func))
+            }
         }
         self.suspends = false;
         self.suspend_on_await = outer;
@@ -3778,10 +3797,13 @@ impl<'a> Visit<'a> for CallSiteCollector<'_> {
             other => {
                 if let Some(member) = other.as_member_expression() {
                     let mut path = Vec::new();
-                    let named = member.static_property_name().and_then(|key| {
-                        path.push(key.as_str().unwrap_or_default().to_string());
-                        base_of(member.object(), &mut path).map(|base| base.to_string())
-                    });
+                    let named = member
+                        .static_property_name()
+                        .and_then(|key| key.as_str())
+                        .and_then(|key_str| {
+                            path.push(key_str.to_string());
+                            base_of(member.object(), &mut path).map(|base| base.to_string())
+                        });
                     match named {
                         Some(base) => {
                             let owner = self.scopes.alias_target(&base, 0);
@@ -6962,6 +6984,20 @@ mod tests {
         let after = r#"function f(){var x;(async function(){q(),await q(),x=!0})();return o("C").fetchQuery(n("WAWebFooQuery.graphql"),{a:x})}"#;
         let (tree, _) = presence_of(after, &["a"]);
         assert_eq!(at(&tree, "a"), VariablePresence::Conditional);
+    }
+
+    #[test]
+    fn an_expression_bodied_async_arrow_suspends_at_its_await() {
+        // The concise body never reaches `visit_statements`, where the
+        // suspension split lives. A write after the `await` has not run when
+        // the call returns, and one before it has.
+        let after = r#"function f(){var x;(async()=> (await q(), x=!0))();return o("C").fetchQuery(n("WAWebFooQuery.graphql"),{a:x})}"#;
+        let (tree, _) = presence_of(after, &["a"]);
+        assert_eq!(at(&tree, "a"), VariablePresence::Conditional);
+
+        let before = r#"function f(){var x;(async()=> (x=!0, await q()))();return o("C").fetchQuery(n("WAWebFooQuery.graphql"),{a:x})}"#;
+        let (tree, _) = presence_of(before, &["a"]);
+        assert_eq!(at(&tree, "a"), VariablePresence::Always);
     }
 
     #[test]

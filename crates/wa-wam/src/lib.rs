@@ -627,16 +627,15 @@ fn parse_extra_private_stats(slice: &str, module: &str) -> Option<Vec<WamPrivate
         fn visit_assignment_expression(&mut self, a: &oxc_ast::ast::AssignmentExpression<'a>) {
             if let Some(m) = a.left.as_member_expression()
                 && let Some(key) = m.static_property_name()
+                && let Some(key_str) = key.as_str()
             {
                 if let Some(v) = as_int(&a.right) {
-                    self.ids
-                        .insert(key.as_str().unwrap_or_default().to_string(), v);
+                    self.ids.insert(key_str.to_string(), v);
                 } else if let Some(days) = as_object(&a.right)
                     .and_then(|o| wa_oxc::obj_prop(o, "rotationPeriodDays"))
                     .and_then(as_int)
                 {
-                    self.periods
-                        .insert(key.as_str().unwrap_or_default().to_string(), days);
+                    self.periods.insert(key_str.to_string(), days);
                 }
             }
             walk::walk_assignment_expression(self, a);
@@ -688,15 +687,12 @@ fn parse_constants(slice: &str, module: &str) -> Vec<WamConstant> {
         fn visit_assignment_expression(&mut self, a: &oxc_ast::ast::AssignmentExpression<'a>) {
             if let Some(m) = a.left.as_member_expression()
                 && let Some(name) = m.static_property_name()
+                && let Some(name_str) = name.as_str()
             {
                 if let Some(v) = as_int(&a.right) {
-                    self.direct
-                        .push((name.as_str().unwrap_or_default().to_string(), v));
+                    self.direct.push((name_str.to_string(), v));
                 } else if let Some(id) = wa_oxc::as_identifier(&a.right) {
-                    self.exports.push((
-                        name.as_str().unwrap_or_default().to_string(),
-                        id.to_string(),
-                    ));
+                    self.exports.push((name_str.to_string(), id.to_string()));
                 }
             }
             walk::walk_assignment_expression(self, a);
@@ -804,15 +800,12 @@ fn parse_events(slice: &str, module: &str) -> Vec<(Option<String>, WamEvent)> {
         fn visit_assignment_expression(&mut self, a: &oxc_ast::ast::AssignmentExpression<'a>) {
             if let Some(m) = a.left.as_member_expression()
                 && let Some(export) = m.static_property_name()
+                && let Some(export_str) = export.as_str()
             {
                 if let Some(span) = define_events_span(&a.right) {
-                    self.by_span
-                        .insert(span, export.as_str().unwrap_or_default().to_string());
+                    self.by_span.insert(span, export_str.to_string());
                 } else if let Some(id) = wa_oxc::as_identifier(&a.right) {
-                    self.pending.push((
-                        export.as_str().unwrap_or_default().to_string(),
-                        id.to_string(),
-                    ));
+                    self.pending.push((export_str.to_string(), id.to_string()));
                 }
             }
             walk::walk_assignment_expression(self, a);
@@ -1054,17 +1047,14 @@ fn parse_enum(slice: &str, module: &str) -> Option<WamEnum> {
         fn visit_assignment_expression(&mut self, a: &oxc_ast::ast::AssignmentExpression<'a>) {
             if let Some(m) = a.left.as_member_expression()
                 && let Some(prop) = m.static_property_name()
+                && let Some(prop_str) = prop.as_str()
             {
                 if let Some(obj) = frozen_object(&a.right) {
                     if let Some(vars) = parse_enum_variants(obj) {
-                        self.named
-                            .push((prop.as_str().unwrap_or_default().to_string(), vars));
+                        self.named.push((prop_str.to_string(), vars));
                     }
                 } else if let Some(id) = wa_oxc::as_identifier(&a.right) {
-                    self.pending.push((
-                        prop.as_str().unwrap_or_default().to_string(),
-                        id.to_string(),
-                    ));
+                    self.pending.push((prop_str.to_string(), id.to_string()));
                 }
             }
             walk::walk_assignment_expression(self, a);

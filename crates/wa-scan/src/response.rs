@@ -5164,7 +5164,9 @@ fn pattern_binding_throws(
             };
             o.properties.iter().any(|prop| {
                 prop.key.static_name().is_some_and(|name| {
-                    let name = name.as_js_str().as_str().unwrap_or_default();
+                    let Some(name) = name.as_js_str().as_str() else {
+                        return false;
+                    };
                     let owned = owned_property(obj, name);
                     // A property this cannot resolve says nothing; one it can carries its own
                     // value down. An ACCESSOR's own text is not that value — it is a function,
@@ -6118,15 +6120,14 @@ fn getters_in_pattern<'a>(
             let Some(name) = key.static_name() else {
                 continue;
             };
-            if seen
-                .iter()
-                .any(|k| k.as_str() == name.as_js_str().as_str().unwrap_or_default())
-            {
+            let Some(name_str) = name.as_js_str().as_str() else {
+                continue;
+            };
+            if seen.iter().any(|k| k.as_str() == name_str) {
                 continue;
             }
-            seen.push(name.as_js_str().as_str().unwrap_or_default().to_string());
-            if let Some(OwnedProperty::Method(m)) =
-                owned_property(object, name.as_js_str().as_str().unwrap_or_default())
+            seen.push(name_str.to_string());
+            if let Some(OwnedProperty::Method(m)) = owned_property(object, name_str)
                 && m.kind == oxc_ast::ast::ObjectMethodKind::Get
             {
                 out.push(m.value.span);
@@ -6142,7 +6143,10 @@ fn getters_in_pattern<'a>(
         // dead, so marking it immediate recorded a write that happens on no path. One that
         // demonstrably cannot hold the name — `...{y: 1}` — leaves the getter standing,
         // which is the half a blanket cut at the last spread was losing.
-        let Some(op) = owned_property(object, name.as_js_str().as_str().unwrap_or_default()) else {
+        let Some(name_str) = name.as_js_str().as_str() else {
+            continue;
+        };
+        let Some(op) = owned_property(object, name_str) else {
             continue;
         };
         match op {
@@ -6193,10 +6197,10 @@ fn getters_in_assignment_target<'a>(
                 let Some(n) = p.name.static_name() else {
                     continue;
                 };
-                (
-                    n.as_js_str().as_str().unwrap_or_default().to_string(),
-                    p.binding.as_assignment_target(),
-                )
+                let Some(name_str) = n.as_js_str().as_str() else {
+                    continue;
+                };
+                (name_str.to_string(), p.binding.as_assignment_target())
             }
         };
         let Some(op) = owned_property(object, &name) else {

@@ -924,7 +924,7 @@ fn relative_arg_path_with(
         let mut cur = e;
         while let Some(m) = cur.as_member_expression() {
             let prop = m.static_property_name()?;
-            keys.push(prop.as_str().unwrap_or_default().to_string());
+            keys.push(prop.as_str()?.to_string());
             cur = m.object();
         }
         keys.reverse();
@@ -2654,9 +2654,10 @@ impl<'a> Visit<'a> for ExportFnFinder<'_> {
                     .visible_function(id.name.as_str(), Some(assign.span.start as usize)),
                 _ => None,
             };
-            if let Some(b) = body {
-                self.out
-                    .push((prop.as_str().unwrap_or_default().to_string(), b));
+            if let Some(b) = body
+                && let Some(prop_str) = prop.as_str()
+            {
+                self.out.push((prop_str.to_string(), b));
             }
         }
         walk::walk_assignment_expression(self, assign);
