@@ -112,7 +112,7 @@ pub fn scan_stanzas_from_modules(source: &str, defs: &[ModuleDefinition]) -> Vec
 fn scan_module(source: &str, helpers: &HelperIndex) -> Vec<StanzaDef> {
     let alloc = Allocator::default();
     let ret = parse_cjs(&alloc, source);
-    if ret.panicked {
+    if ret.fatal_error {
         return Vec::new();
     }
     let module_name = ret
@@ -208,6 +208,7 @@ impl<'a> Visit<'a> for StanzaCollector<'_> {
             .filter(|m| as_identifier(m.object()).is_some_and(|o| self.factory_params.contains(o)))
             .and_then(|m| m.static_property_name())
             .filter(|p| *p != "__esModule" && *p != "prototype")
+            .and_then(|n| n.as_str())
             .map(str::to_string);
         let prev = self.current_export.clone();
         if let Some(e) = &export {

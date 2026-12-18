@@ -40,7 +40,7 @@ pub fn extract_link(slices: &HashMap<&str, &str>) -> Result<GroupLinkContract, S
         .ok_or("missing group handler")?;
     let allocator = Allocator::default();
     let parsed = wa_oxc::parse_cjs(&allocator, source);
-    if parsed.panicked || !parsed.errors.is_empty() {
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
         return Err("invalid complete group module".into());
     }
     crate::group_qualification::validate_providers(slices)?;
@@ -243,14 +243,17 @@ fn project_case(
         let ObjectPropertyKind::ObjectProperty(p) = property else {
             return Err("spread in link action table".into());
         };
-        if p.computed {
+        if p.key.is_computed() {
             return Err("computed action key".into());
         }
         let key = p
             .key
             .static_name()
             .ok_or("dynamic action key")?
-            .into_owned();
+            .as_js_str()
+            .as_str()
+            .ok_or("dynamic action key")?
+            .to_string();
         let action = resolve_pure_constant(&p.value, resolver)?;
         if actions.insert(key, action).is_some() {
             return Err("duplicate action key".into());
@@ -559,14 +562,17 @@ fn object_fields<'b, 'a>(
         let ObjectPropertyKind::ObjectProperty(p) = property else {
             return Err("spread in output object".into());
         };
-        if p.computed {
+        if p.key.is_computed() {
             return Err("computed output key".into());
         }
         let key = p
             .key
             .static_name()
             .ok_or("nonliteral output key")?
-            .into_owned();
+            .as_js_str()
+            .as_str()
+            .ok_or("nonliteral output key")?
+            .to_string();
         if fields.iter().any(|(name, _)| name == &key) {
             return Err("duplicate output key".into());
         }

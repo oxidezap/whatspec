@@ -146,7 +146,9 @@ impl<'a> Visit<'a> for WasmVisitor {
         // Any `*.wasm` literal in the module: the glue's payload name, whatever
         // (minified) variable it is assigned to. Base64 data URIs are inlined payloads,
         // not fetchable resources.
-        let value = lit.value.as_str();
+        let Some(value) = lit.value.as_str() else {
+            return;
+        };
         if value.ends_with(BINARY_SUFFIX) && !value.starts_with(DATA_URI_PREFIX) {
             self.binary_files.push(value.to_string());
         }

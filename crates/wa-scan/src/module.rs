@@ -104,7 +104,7 @@ pub fn scan_module_outcome(
     let ret = wa_oxc::parse_cjs(&alloc, source);
     // A catastrophic parse failure leaves an empty program; surface it instead of
     // silently treating the module as "no iq found".
-    if ret.panicked {
+    if ret.fatal_error {
         return Err(DropReason::ParseError);
     }
 
@@ -569,9 +569,10 @@ impl<'a> Visit<'a> for ModuleScanner<'_> {
             && let Some(prop) = m.static_property_name()
             && prop != "__esModule"
             && prop != "prototype"
+            && let Some(prop_str) = prop.as_str()
         {
-            self.exports.push(prop.to_string());
-            export = Some(prop.to_string());
+            self.exports.push(prop_str.to_string());
+            export = Some(prop_str.to_string());
         }
         // Tag iq calls inside `e.<name> = …` with `<name>`; restore on exit so
         // nested assignments don't leak their name to siblings.

@@ -92,7 +92,7 @@ fn resolve_parser_name(arg: &Argument, source: &str) -> Option<String> {
 fn resolve_string_binding(source: &str, name: &str) -> Option<String> {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, source);
-    if ret.panicked {
+    if ret.fatal_error {
         return None;
     }
     let mut finder = StringBindingFinder {
@@ -137,7 +137,7 @@ impl<'a> Visit<'a> for StringBindingFinder<'_> {
 pub fn parse_module_wap_parsers(source: &str) -> Vec<ParsedResponse> {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, source);
-    if ret.panicked {
+    if ret.fatal_error {
         return Vec::new();
     }
     let mut collector = ParserCollector {
@@ -2551,7 +2551,7 @@ impl ModuleScope {
         }
         let alloc = Allocator::default();
         let ret = wa_oxc::parse_cjs(&alloc, module_source);
-        if ret.panicked {
+        if ret.fatal_error {
             return Self::default();
         }
         let mut b = ModuleScopeBuilder {
@@ -2752,7 +2752,7 @@ fn analyze_node_helper(
 ) -> (Vec<ParsedField>, Vec<String>, Vec<ResponseAssertion>) {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, body_src);
-    if ret.panicked {
+    if ret.fatal_error {
         return (Vec::new(), Vec::new(), Vec::new());
     }
     let mut a = ParserAnalyzer {
@@ -2803,7 +2803,7 @@ fn analyze_child_node(
 ) -> Vec<ParsedField> {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, body_src);
-    if ret.panicked {
+    if ret.fatal_error {
         return Vec::new();
     }
     let mut a = ParserAnalyzer {
@@ -3318,9 +3318,10 @@ fn named_member<'b, 'a>(
         // Peeled: `f[("call")]` names the same property as `f["call"]`, and parentheses around
         // a key change nothing about which one it is.
         Expression::ComputedMemberExpression(m) => match peel(&m.expression) {
-            Expression::StringLiteral(s) => {
-                Some((std::borrow::Cow::Borrowed(s.value.as_str()), &m.object))
-            }
+            Expression::StringLiteral(s) => s
+                .value
+                .as_str()
+                .map(|v| (std::borrow::Cow::Borrowed(v), &m.object)),
             // A template with nothing substituted into it is a string spelled another way, and
             // ``f[`call`]`` reaches the same function as `f.call`. One with a substitution names
             // whatever that evaluates to, which is not a question for a syntactic pass.
@@ -3328,7 +3329,8 @@ fn named_member<'b, 'a>(
                 .quasis
                 .first()
                 .and_then(|q| q.value.cooked.as_ref())
-                .map(|c| (std::borrow::Cow::Borrowed(c.as_str()), &m.object)),
+                .and_then(|c| c.as_str())
+                .map(|v| (std::borrow::Cow::Borrowed(v), &m.object)),
             _ => None,
         },
         _ => None,
@@ -3348,7 +3350,11 @@ fn bind_member<'b, 'a>(callee: &'b Expression<'a>) -> Option<&'b Expression<'a>>
     if reference_discarded(callee) {
         return None;
     }
-    match named_member(invoked_callee(callee)) {
+    let named = match invoked_callee(callee) {
+        InvokedCallee::Expression(e) => named_member(e),
+        InvokedCallee::Function(_) => None,
+    };
+    match named {
         Some((name, object)) if name == "bind" => Some(object),
         _ => None,
     }
@@ -3373,7 +3379,24 @@ fn reference_discarded(e: &Expression<'_>) -> bool {
 /// `(0, function(){ … })()` is how a minifier calls a function with `this` unbound, and reading
 /// only the parenthesised form classified that body as one nobody calls — so a write inside it
 /// stayed confined and the helper's fields were published on the node it had moved away from.
-fn invoked_callee<'b, 'a>(mut e: &'b Expression<'a>) -> &'b Expression<'a> {
+/// What a call actually invokes: an expression, or the `Function` a concise
+/// method holds, which the newer AST does not wrap in an expression node.
+#[derive(Clone, Copy)]
+enum InvokedCallee<'b, 'a> {
+    Expression(&'b Expression<'a>),
+    Function(&'b oxc_ast::ast::Function<'a>),
+}
+
+impl InvokedCallee<'_, '_> {
+    fn span(&self) -> Span {
+        match self {
+            InvokedCallee::Expression(e) => e.span(),
+            InvokedCallee::Function(f) => f.span,
+        }
+    }
+}
+
+fn invoked_callee<'b, 'a>(mut e: &'b Expression<'a>) -> InvokedCallee<'b, 'a> {
     // A member taken through the comma operator is a bare function VALUE: the reference is
     // discarded, so `(0, f.call)(null)` hands `Function.prototype.call` an `undefined` receiver
     // and throws before `f` is entered. Parentheses keep the reference and are not this.
@@ -3409,7 +3432,7 @@ fn invoked_callee<'b, 'a>(mut e: &'b Expression<'a>) -> &'b Expression<'a> {
             }
             Expression::CallExpression(c) => match bind_member(&c.callee) {
                 Some(object) => object,
-                None => return e,
+                None => return InvokedCallee::Expression(e),
             },
             other => match named_member(other) {
                 Some((name, object))
@@ -3425,12 +3448,17 @@ fn invoked_callee<'b, 'a>(mut e: &'b Expression<'a>) -> &'b Expression<'a> {
                 // getter and call whatever it returned.
                 Some((name, object)) => match peel(object) {
                     Expression::ObjectExpression(o) => match owned_property(o, name.as_ref()) {
-                        Some(op) if op.kind == oxc_ast::ast::PropertyKind::Init => &op.value,
-                        _ => return other,
+                        Some(OwnedProperty::Data(op)) => &op.value,
+                        Some(OwnedProperty::Method(m))
+                            if m.kind == oxc_ast::ast::ObjectMethodKind::Method =>
+                        {
+                            return InvokedCallee::Function(&m.value);
+                        }
+                        _ => return InvokedCallee::Expression(other),
                     },
-                    _ => return other,
+                    _ => return InvokedCallee::Expression(other),
                 },
-                _ => return other,
+                _ => return InvokedCallee::Expression(other),
             },
         };
     }
@@ -3845,7 +3873,7 @@ fn invoked_regions(f: &Function<'_>) -> Vec<Span> {
     if f.generator {
         vec![f.params.span]
     } else {
-        synchronous_until(f.r#async, f.span, f.body.as_deref())
+        synchronous_until(f.r#async, f.span, f.body.as_deref(), None)
     }
 }
 
@@ -3853,6 +3881,7 @@ fn synchronous_until(
     is_async: bool,
     span: Span,
     body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+    expression_body: Option<&Expression<'_>>,
 ) -> Vec<Span> {
     if !is_async {
         return vec![span];
@@ -4211,6 +4240,8 @@ fn synchronous_until(
     };
     if let Some(body) = body {
         probe.visit_function_body(body);
+    } else if let Some(expression) = expression_body {
+        probe.visit_expression(expression);
     }
     // Each continuation runs until the next suspension EVERY surviving path reaches. Recording
     // it to the end of the body — which is how it was first written — treated a write past a
@@ -4363,7 +4394,7 @@ fn shadowed_case_tests(cases: &oxc_allocator::Vec<'_, oxc_ast::ast::SwitchCase<'
 /// shadows nothing.
 fn literal_case_key(e: &Expression<'_>) -> Option<String> {
     match e {
-        Expression::StringLiteral(l) => Some(format!("s{}", l.value)),
+        Expression::StringLiteral(l) => Some(format!("s{}", l.value.as_str()?)),
         Expression::NumericLiteral(l) => Some(format!("n{}", l.value)),
         Expression::BooleanLiteral(l) => Some(format!("b{}", l.value)),
         Expression::NullLiteral(_) => Some("null".to_string()),
@@ -4604,10 +4635,11 @@ fn apply_list_throws(callee_expr: &Expression<'_>, arguments: &[Argument<'_>]) -
 /// Whether `new` can call this callee at all. A class and a plain function can be constructed;
 /// an arrow, an async function and a generator cannot, and `new` on one throws before its
 /// parameters or body are evaluated.
-fn is_constructible(callee: &Expression<'_>) -> bool {
+fn is_constructible(callee: InvokedCallee<'_, '_>) -> bool {
     match callee {
-        Expression::ClassExpression(_) => true,
-        Expression::FunctionExpression(f) => !f.generator && !f.r#async,
+        InvokedCallee::Expression(Expression::ClassExpression(_)) => true,
+        InvokedCallee::Function(f) => !f.generator && !f.r#async,
+        InvokedCallee::Expression(Expression::FunctionExpression(f)) => !f.generator && !f.r#async,
         _ => false,
     }
 }
@@ -4694,7 +4726,7 @@ fn heritage_throws(super_class: &Expression<'_>) -> bool {
 /// today's answer, and the fields are treated as skipped only when an unconditional exit is
 /// reached with none seen. Guessing the other way suppresses a write that really happens.
 fn instance_fields_initialize(class: &oxc_ast::ast::Class<'_>) -> bool {
-    let Some(heritage) = class.super_class.as_ref() else {
+    let Some(heritage) = class.heritage_expression() else {
         return true;
     };
     // `extends null` is a legal class and an impossible construction: the derived constructor's
@@ -4811,7 +4843,9 @@ fn calls_super(st: &Statement<'_>) -> bool {
                 self.found = true;
             }
             // `(() => super())()` runs its body here, so what it calls this statement calls.
-            if let Expression::ArrowFunctionExpression(f) = invoked_callee(&c.callee) {
+            if let InvokedCallee::Expression(Expression::ArrowFunctionExpression(f)) =
+                invoked_callee(&c.callee)
+            {
                 self.invoked.push(f.span);
             }
             walk::walk_call_expression(self, c);
@@ -4852,7 +4886,11 @@ fn calls_super(st: &Statement<'_>) -> bool {
 /// constructor body and the instance field initializers come after. Naming the whole class span
 /// had `new (class { static x = parse(current); })(current = other)` read the static initializer
 /// as seeing a write it precedes, and the helper's fields were lost from a shape that has them.
-fn construction_regions(callee: &Expression<'_>, constructs: bool) -> Vec<Span> {
+fn construction_regions(callee: InvokedCallee<'_, '_>, constructs: bool) -> Vec<Span> {
+    let callee = match callee {
+        InvokedCallee::Expression(e) => e,
+        InvokedCallee::Function(f) => return vec![f.span],
+    };
     let Expression::ClassExpression(c) = callee else {
         return vec![callee.span()];
     };
@@ -4954,7 +4992,7 @@ fn suppressed_defaults(
             Some(_) => None,
             None => Some(supplied),
         };
-        suppress_in_pattern(&param.pattern, reached, &mut out);
+        suppress_in_pattern(&param.pattern, reached.map(SuppliedValue::Expr), &mut out);
     }
     out
 }
@@ -5126,7 +5164,10 @@ fn pattern_binding_throws(
             };
             o.properties.iter().any(|prop| {
                 prop.key.static_name().is_some_and(|name| {
-                    let owned = owned_property(obj, name.as_ref());
+                    let Some(name) = name.as_js_str().as_str() else {
+                        return false;
+                    };
+                    let owned = owned_property(obj, name);
                     // A property this cannot resolve says nothing; one it can carries its own
                     // value down. An ACCESSOR's own text is not that value — it is a function,
                     // which is neither nullish nor a literal object, so descending through one
@@ -5145,22 +5186,35 @@ fn pattern_binding_throws(
                     // its own bound, that a plain identifier binds it perfectly well.
                     // `owned_property` answers `None` for "absent" and for "cannot say" alike,
                     // which is right for every other caller and loses this decline.
-                    if owned.is_none() && property_certainly_absent(obj, name.as_ref()) {
+                    if owned.is_none() && property_certainly_absent(obj, name) {
                         return pattern_binding_throws(&prop.value, None, undefined_is_the_global);
                     }
-                    owned.is_some_and(|op| match op.kind {
-                        oxc_ast::ast::PropertyKind::Init => pattern_binding_throws(
+                    owned.is_some_and(|op| match op {
+                        OwnedProperty::Data(op) => pattern_binding_throws(
                             &prop.value,
                             Some(&op.value),
                             undefined_is_the_global,
                         ),
+                        // A concise method's value is the function itself. An
+                        // object pattern over it binds properties the function
+                        // does not have, but an array pattern cannot take a
+                        // function apart at all and throws before the body runs.
+                        OwnedProperty::Method(m)
+                            if m.kind == oxc_ast::ast::ObjectMethodKind::Method =>
+                        {
+                            let mut pat = &prop.value;
+                            while let BP::AssignmentPattern(inner) = pat {
+                                pat = &inner.left;
+                            }
+                            matches!(pat, BP::ArrayPattern(_))
+                        }
                         // A getter supplies the value by RUNNING, and what it hands back is
                         // unreadable — the pair matters, because `{ get x(){…}, set x(v){} }`
                         // ends up with both and reading it calls the getter. `owned_property`
                         // hands back the LAST property of the name, which for that literal is
                         // the setter, so the question cannot be asked of it alone.
-                        _ => {
-                            setter_without_getter(obj, name.as_ref())
+                        OwnedProperty::Method(_) => {
+                            setter_without_getter(obj, name)
                                 && pattern_binding_throws(
                                     &prop.value,
                                     None,
@@ -5196,7 +5250,9 @@ fn pattern_binding_throws(
                 return false;
             }
             a.elements.iter().enumerate().any(|(i, el)| {
-                let Some(el) = el.as_ref() else { return false };
+                let Some(el) = el.as_binding_pattern() else {
+                    return false;
+                };
                 // An elision, and a position past the end of the literal, both hold
                 // `undefined` — `([{x}])([])` throws exactly as `([{x}])([undefined])` does.
                 let at = arr.elements.get(i).and_then(|e| e.as_expression());
@@ -5255,7 +5311,7 @@ fn instance_definition<'b, 'a>(
     class: &'b oxc_ast::ast::Class<'a>,
     name: &str,
 ) -> Option<&'b oxc_ast::ast::MethodDefinition<'a>> {
-    if class.super_class.is_some() || !instance_fields_initialize(class) {
+    if class.heritage_expression().is_some() || !instance_fields_initialize(class) {
         return None;
     }
     // …and there has to BE an instance. A constructor that leaves by throwing builds nothing, so
@@ -5275,10 +5331,16 @@ fn instance_definition<'b, 'a>(
     }
     let overwritten = class.body.body.iter().any(|el| match el {
         oxc_ast::ast::ClassElement::PropertyDefinition(p) => {
-            !p.r#static && p.key.static_name().as_deref().is_none_or(|k| k == name)
+            !p.r#static
+                && p.key
+                    .static_name()
+                    .is_none_or(|n| n.as_js_str().as_str() == Some(name))
         }
         oxc_ast::ast::ClassElement::AccessorProperty(p) => {
-            !p.r#static && p.key.static_name().as_deref().is_none_or(|k| k == name)
+            !p.r#static
+                && p.key
+                    .static_name()
+                    .is_none_or(|n| n.as_js_str().as_str() == Some(name))
         }
         _ => false,
     });
@@ -5289,7 +5351,9 @@ fn instance_definition<'b, 'a>(
         oxc_ast::ast::ClassElement::MethodDefinition(m)
             if !m.r#static
                 && m.kind != oxc_ast::ast::MethodDefinitionKind::Constructor
-                && m.key.static_name().as_deref() == Some(name) =>
+                && m.key
+                    .static_name()
+                    .is_some_and(|n| n.as_js_str().as_str() == Some(name)) =>
         {
             Some(&**m)
         }
@@ -5328,7 +5392,7 @@ fn default_raises(
         oxc_ast::ast::BindingPattern::ArrayPattern(a) => a
             .elements
             .iter()
-            .flatten()
+            .filter_map(|el| el.as_binding_pattern())
             .any(|el| default_raises(el, None, suppressed)),
         _ => false,
     }
@@ -5510,10 +5574,16 @@ fn static_definition<'b, 'a>(
         // The same three-way answer the property lookup beside it needed: absent, present, and
         // unknowable are three, and treating the third as the first invents a body that runs.
         oxc_ast::ast::ClassElement::PropertyDefinition(p) => {
-            p.r#static && p.key.static_name().as_deref().is_none_or(|k| k == name)
+            p.r#static
+                && p.key
+                    .static_name()
+                    .is_none_or(|n| n.as_js_str().as_str() == Some(name))
         }
         oxc_ast::ast::ClassElement::AccessorProperty(p) => {
-            p.r#static && p.key.static_name().as_deref().is_none_or(|k| k == name)
+            p.r#static
+                && p.key
+                    .static_name()
+                    .is_none_or(|n| n.as_js_str().as_str() == Some(name))
         }
         _ => false,
     });
@@ -5536,13 +5606,19 @@ fn static_definition<'b, 'a>(
             oxc_ast::ast::ClassElement::MethodDefinition(m)
                 if m.r#static
                     && m.kind != oxc_ast::ast::MethodDefinitionKind::Constructor
-                    && m.key.static_name().as_deref().is_none_or(|k| k == name) =>
+                    && m.key
+                        .static_name()
+                        .is_none_or(|n| n.as_js_str().as_str() == Some(name)) =>
             {
                 Some(&**m)
             }
             _ => None,
         })
-        .filter(|m| m.key.static_name().as_deref() == Some(name))
+        .filter(|m| {
+            m.key
+                .static_name()
+                .is_some_and(|n| n.as_js_str().as_str() == Some(name))
+        })
 }
 
 /// Whether `e` plainly has an own enumerable property, so `for-in` over it runs its body.
@@ -5570,7 +5646,10 @@ fn enumerates_at_least_once(e: &Expression<'_>) -> bool {
             // answer for a different reason. A key written plainly is a string or a number,
             // and a number is a string here; only a computed one raises the question at all.
             oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-                !sets_the_prototype(op) && (!op.computed || op.key.static_name().is_some())
+                !sets_the_prototype(op) && (!op.key.is_computed() || op.key.static_name().is_some())
+            }
+            oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => {
+                !m.key.is_computed() || m.key.static_name().is_some()
             }
         })
 }
@@ -5594,29 +5673,43 @@ fn setter_without_getter(obj: &oxc_ast::ast::ObjectExpression<'_>, name: &str) -
                     return false;
                 }
             }
-            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-                if op.key.static_name().as_deref() != Some(name) || sets_the_prototype(op) {
+            oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => {
+                if m.key
+                    .static_name()
+                    .is_none_or(|n| n.as_js_str().as_str() != Some(name))
+                {
                     continue;
                 }
-                match op.kind {
-                    // A data property — a concise method included — replaces the whole
-                    // accessor pair, so nothing written ABOVE it is part of what the object
-                    // holds and the scan stops. It does not answer the question, though: an
-                    // accessor written BELOW it replaces the data property right back, so
-                    // `{ x: 1, set x(v){} }` reads `undefined` too. Returning a flat `false`
-                    // here said the opposite, and the mutation that changed this arm to fall
-                    // through is what turned the case up.
-                    //
-                    // `saw_setter` is always true where this arm is reached from the one caller
-                    // — it asks only when the LAST property of the name is an accessor, and a
-                    // getter would have returned above — so `true` would pass every test here.
-                    // Kept anyway, and said rather than hidden: the flag is what makes this
-                    // function state its own rule, and `true` would make it correct only by the
-                    // caller's precondition. No mutation of mine can tell them apart.
-                    oxc_ast::ast::PropertyKind::Init => return saw_setter,
-                    oxc_ast::ast::PropertyKind::Get => return false,
-                    oxc_ast::ast::PropertyKind::Set => saw_setter = true,
+                match m.kind {
+                    oxc_ast::ast::ObjectMethodKind::Method => return saw_setter,
+                    oxc_ast::ast::ObjectMethodKind::Get => return false,
+                    oxc_ast::ast::ObjectMethodKind::Set => saw_setter = true,
                 }
+            }
+            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
+                if op
+                    .key
+                    .static_name()
+                    .is_none_or(|n| n.as_js_str().as_str() != Some(name))
+                    || sets_the_prototype(op)
+                {
+                    continue;
+                }
+                // A data property replaces the whole accessor pair, so nothing
+                // written ABOVE it is part of what the object holds and the scan
+                // stops. It does not answer the question, though: an accessor
+                // written BELOW it replaces the data property right back, so
+                // `{ x: 1, set x(v){} }` reads `undefined` too. Returning a flat
+                // `false` here said the opposite, and the mutation that changed
+                // this arm to fall through is what turned the case up.
+                //
+                // `saw_setter` is always true where this arm is reached from the one caller
+                // — it asks only when the LAST property of the name is an accessor, and a
+                // getter would have returned above — so `true` would pass every test here.
+                // Kept anyway, and said rather than hidden: the flag is what makes this
+                // function state its own rule, and `true` would make it correct only by the
+                // caller's precondition. No mutation of mine can tell them apart.
+                return saw_setter;
             }
         }
     }
@@ -5757,8 +5850,9 @@ fn call_throws(c: &CallExpression<'_>) -> bool {
     }
     let callee = invoked_callee(&c.callee);
     let params = match callee {
-        Expression::FunctionExpression(f) => Some(&f.params),
-        Expression::ArrowFunctionExpression(f) => Some(&f.params),
+        InvokedCallee::Function(f) => Some(&f.params),
+        InvokedCallee::Expression(Expression::FunctionExpression(f)) => Some(&f.params),
+        InvokedCallee::Expression(Expression::ArrowFunctionExpression(f)) => Some(&f.params),
         _ => None,
     };
     // A default the call SUPPLIES a value for never runs, so the ones that raise are only those
@@ -5783,10 +5877,21 @@ fn call_throws(c: &CallExpression<'_>) -> bool {
         return true;
     }
     match callee {
-        Expression::FunctionExpression(f) if !f.generator && !f.r#async => {
+        InvokedCallee::Function(f) if !f.generator && !f.r#async => {
             f.body.as_ref().is_some_and(|b| throws_out(&b.statements))
         }
-        Expression::ArrowFunctionExpression(f) if !f.r#async => throws_out(&f.body.statements),
+        InvokedCallee::Expression(Expression::FunctionExpression(f))
+            if !f.generator && !f.r#async =>
+        {
+            f.body.as_ref().is_some_and(|b| throws_out(&b.statements))
+        }
+        InvokedCallee::Expression(Expression::ArrowFunctionExpression(f)) if !f.r#async => {
+            match (f.get_function_body(), f.get_expression()) {
+                (Some(body), _) => throws_out(&body.statements),
+                (None, Some(expression)) => expression_throws(expression),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -5918,7 +6023,10 @@ fn certainly_not_iterable(e: &Expression<'_>) -> bool {
                 !certainly_nullish(&op.value)
             }
             oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-                op.computed && op.key.static_name().is_none()
+                op.key.is_computed() && op.key.static_name().is_none()
+            }
+            oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => {
+                m.key.is_computed() && m.key.static_name().is_none()
             }
         }),
         // A function is an object with no `Symbol.iterator` and no way to be given one in the
@@ -5939,7 +6047,7 @@ fn certainly_not_iterable(e: &Expression<'_>) -> bool {
         // `extends null` is the exception and keeps its answer: the constructor's prototype is
         // `Function.prototype`, which has no iterator, so nothing is inherited.
         Expression::ClassExpression(c)
-            if c.super_class
+            if c.heritage_expression()
                 .as_ref()
                 .is_some_and(|h| !certainly_nullish(h)) =>
         {
@@ -5948,13 +6056,13 @@ fn certainly_not_iterable(e: &Expression<'_>) -> bool {
         Expression::ClassExpression(c) => !c.body.body.iter().any(|el| match el {
             oxc_ast::ast::ClassElement::StaticBlock(_) => true,
             oxc_ast::ast::ClassElement::MethodDefinition(m) => {
-                m.r#static && m.computed && m.key.static_name().is_none()
+                m.r#static && m.key.is_computed() && m.key.static_name().is_none()
             }
             oxc_ast::ast::ClassElement::PropertyDefinition(p) => {
-                p.r#static && p.computed && p.key.static_name().is_none()
+                p.r#static && p.key.is_computed() && p.key.static_name().is_none()
             }
             oxc_ast::ast::ClassElement::AccessorProperty(p) => {
-                p.r#static && p.computed && p.key.static_name().is_none()
+                p.r#static && p.key.is_computed() && p.key.static_name().is_none()
             }
             oxc_ast::ast::ClassElement::TSIndexSignature(_) => false,
         }),
@@ -6004,21 +6112,25 @@ fn getters_in_pattern<'a>(
         // rule with one of its two readers missing it.
         let mut seen: Vec<String> = Vec::new();
         for p in &object.properties {
-            let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) = p else {
+            let key = match p {
+                oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => &op.key,
+                oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => &m.key,
+                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => continue,
+            };
+            let Some(name) = key.static_name() else {
                 continue;
             };
-            let Some(name) = op.key.static_name() else {
+            let Some(name_str) = name.as_js_str().as_str() else {
                 continue;
             };
-            if seen.iter().any(|k| k == name.as_ref()) {
+            if seen.iter().any(|k| k.as_str() == name_str) {
                 continue;
             }
-            seen.push(name.to_string());
-            if let Some(owned) = owned_property(object, name.as_ref())
-                && owned.kind == oxc_ast::ast::PropertyKind::Get
-                && let Expression::FunctionExpression(f) = &owned.value
+            seen.push(name_str.to_string());
+            if let Some(OwnedProperty::Method(m)) = owned_property(object, name_str)
+                && m.kind == oxc_ast::ast::ObjectMethodKind::Get
             {
-                out.push(f.span);
+                out.push(m.value.span);
             }
         }
     }
@@ -6031,26 +6143,30 @@ fn getters_in_pattern<'a>(
         // dead, so marking it immediate recorded a write that happens on no path. One that
         // demonstrably cannot hold the name — `...{y: 1}` — leaves the getter standing,
         // which is the half a blanket cut at the last spread was losing.
-        let Some(op) = owned_property(object, name.as_ref()) else {
+        let Some(name_str) = name.as_js_str().as_str() else {
             continue;
         };
-        {
-            if op.kind == oxc_ast::ast::PropertyKind::Get
-                && let Expression::FunctionExpression(f) = &op.value
-            {
-                out.push(f.span);
+        let Some(op) = owned_property(object, name_str) else {
+            continue;
+        };
+        match op {
+            OwnedProperty::Method(m) if m.kind == oxc_ast::ast::ObjectMethodKind::Get => {
+                out.push(m.value.span);
             }
-        }
-        // …and one level further in, for as far as both sides are written out. The pattern
-        // below this property takes apart the value of THIS one, so a getter there is invoked
-        // by the same binding.
-        // No `PropertyKind::Init` test beside the match: a getter's or setter's value is a
-        // FUNCTION, never an object literal, so the pattern below already excludes them. The
-        // mutation dropping it changed no answer, and the redundancy is visible right here.
-        if let oxc_ast::ast::BindingPattern::ObjectPattern(inner) = &prop.value
-            && let Expression::ObjectExpression(o) = &op.value
-        {
-            getters_in_pattern(inner, o, out);
+            OwnedProperty::Data(op) => {
+                // …and one level further in, for as far as both sides are written out. The pattern
+                // below this property takes apart the value of THIS one, so a getter there is invoked
+                // by the same binding.
+                // No `PropertyKind::Init` test beside the match: a getter's or setter's value is a
+                // FUNCTION, never an object literal, so the pattern below already excludes them. The
+                // mutation dropping it changed no answer, and the redundancy is visible right here.
+                if let oxc_ast::ast::BindingPattern::ObjectPattern(inner) = &prop.value
+                    && let Expression::ObjectExpression(o) = &op.value
+                {
+                    getters_in_pattern(inner, o, out);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -6081,37 +6197,44 @@ fn getters_in_assignment_target<'a>(
                 let Some(n) = p.name.static_name() else {
                     continue;
                 };
-                (n.to_string(), p.binding.as_assignment_target())
+                let Some(name_str) = n.as_js_str().as_str() else {
+                    continue;
+                };
+                (name_str.to_string(), p.binding.as_assignment_target())
             }
         };
         let Some(op) = owned_property(object, &name) else {
             continue;
         };
-        if op.kind == oxc_ast::ast::PropertyKind::Get
-            && let Expression::FunctionExpression(f) = &op.value
-        {
-            out.push(f.span);
-        }
-        // …and one level in, for as far as both sides are written out — the pattern below this
-        // property takes apart the value of THIS one, so a getter there is invoked by the same
-        // read. The nesting the parameter-binding walker already has, on the other spelling.
-        if let Some(oxc_ast::ast::AssignmentTarget::ObjectAssignmentTarget(inner)) = nested
-            && let Expression::ObjectExpression(o) = &op.value
-        {
-            getters_in_assignment_target(inner, o, out);
+        match op {
+            OwnedProperty::Method(m) if m.kind == oxc_ast::ast::ObjectMethodKind::Get => {
+                out.push(m.value.span);
+            }
+            OwnedProperty::Data(op) => {
+                // …and one level in, for as far as both sides are written out — the pattern below this
+                // property takes apart the value of THIS one, so a getter there is invoked by the same
+                // read. The nesting the parameter-binding walker already has, on the other spelling.
+                if let Some(oxc_ast::ast::AssignmentTarget::ObjectAssignmentTarget(inner)) = nested
+                    && let Expression::ObjectExpression(o) = &op.value
+                {
+                    getters_in_assignment_target(inner, o, out);
+                }
+            }
+            _ => {}
         }
     }
 }
 
 /// The formals a call binds, for the callee shapes that have any.
 fn callee_params<'b, 'a>(
-    callee: &'b Expression<'a>,
+    callee: InvokedCallee<'b, 'a>,
     constructs: bool,
 ) -> Option<&'b oxc_ast::ast::FormalParameters<'a>> {
     match callee {
-        Expression::FunctionExpression(f) => Some(&f.params),
-        Expression::ArrowFunctionExpression(f) => Some(&f.params),
-        Expression::ClassExpression(c) if constructs => {
+        InvokedCallee::Function(f) => Some(&f.params),
+        InvokedCallee::Expression(Expression::FunctionExpression(f)) => Some(&f.params),
+        InvokedCallee::Expression(Expression::ArrowFunctionExpression(f)) => Some(&f.params),
+        InvokedCallee::Expression(Expression::ClassExpression(c)) if constructs => {
             c.body.body.iter().find_map(|el| match el {
                 oxc_ast::ast::ClassElement::MethodDefinition(m)
                     if m.kind == oxc_ast::ast::MethodDefinitionKind::Constructor =>
@@ -6136,16 +6259,29 @@ fn callee_params<'b, 'a>(
 /// is `None` wherever it does not — an argument that is not a literal object or array, a
 /// property this call does not name, a spread, a computed key. Every one of those leaves the
 /// default running, which is the conservative side.
+/// A value a pattern is supplied with: a written expression, or the function
+/// a shorthand method holds, which has no expression node to borrow.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // The function payload is never read. The variant itself is the fact that a value was supplied.
+enum SuppliedValue<'b, 'a> {
+    Expr(&'b Expression<'a>),
+    Function(&'b oxc_ast::ast::Function<'a>),
+}
+
 fn suppress_in_pattern(
     pat: &oxc_ast::ast::BindingPattern<'_>,
-    value: Option<&Expression<'_>>,
+    value: Option<SuppliedValue<'_, '_>>,
     out: &mut Vec<Span>,
 ) {
     use oxc_ast::ast::BindingPattern as BP;
     match pat {
         BP::BindingIdentifier(_) => {}
         BP::AssignmentPattern(p) => {
-            let supplied = value.is_some_and(definitely_defined);
+            let supplied = match value {
+                Some(SuppliedValue::Expr(e)) => definitely_defined(e),
+                Some(SuppliedValue::Function(_)) => true,
+                None => false,
+            };
             if supplied {
                 out.push(p.right.span());
             }
@@ -6162,8 +6298,11 @@ fn suppress_in_pattern(
             // moment one appeared threw those away too.
             // Peeled, for the reason the `.apply` list is: `({x: 1})` is the object `{x: 1}`
             // is, and matching the written node discarded properties that really are supplied.
-            let obj = match value.map(peel) {
-                Some(Expression::ObjectExpression(obj)) => Some(obj),
+            let obj = match value {
+                Some(SuppliedValue::Expr(e)) => match peel(e) {
+                    Expression::ObjectExpression(obj) => Some(obj),
+                    _ => None,
+                },
                 _ => None,
             };
             for prop in &o.properties {
@@ -6172,6 +6311,7 @@ fn suppress_in_pattern(
                 // nothing, because `static_name` already answers `None` for a key that is not:
                 // an inert gate that only cost precision. Removed rather than documented.
                 let named = prop.key.static_name().and_then(|name| {
+                    let name = name.as_js_str().as_str()?;
                     // The LAST property of that name, which is the one the object ends up with,
                     // and only when no spread could have replaced it. Taking the first had `{x:
                     // 1, ["x"]: undefined}` read as supplying `x`, suppressing a default the
@@ -6179,14 +6319,20 @@ fn suppress_in_pattern(
                     // regardless discarded a property `...{y: 1}` cannot touch. `owned_property`
                     // answers both, and the getter walk beside it reads the very same function
                     // rather than a second copy of this rule.
-                    owned_property(obj?, name.as_ref())
+                    owned_property(obj?, name)
                         // `{get x(){ … }}` supplies `x` by INVOKING that function, whose result
                         // this cannot read — and `{set x(v){}}` supplies no getter at all, so
                         // reading `x` yields `undefined` and the default runs. The property's own
                         // text is the value only for a plain one; a shorthand METHOD is plain in
                         // that sense, its value being the function itself.
-                        .and_then(|op| {
-                            (op.kind == oxc_ast::ast::PropertyKind::Init).then_some(&op.value)
+                        .and_then(|op| match op {
+                            OwnedProperty::Data(op) => Some(SuppliedValue::Expr(&op.value)),
+                            OwnedProperty::Method(m)
+                                if m.kind == oxc_ast::ast::ObjectMethodKind::Method =>
+                            {
+                                Some(SuppliedValue::Function(&m.value))
+                            }
+                            _ => None,
                         })
                 });
                 suppress_in_pattern(&prop.value, named, out);
@@ -6200,7 +6346,7 @@ fn suppress_in_pattern(
             // threw those away too. The mirror of the object rule, which keeps what comes
             // after the last spread because there names shift and positions do not.
             let items: Option<&[oxc_ast::ast::ArrayExpressionElement<'_>]> = match value {
-                Some(Expression::ArrayExpression(arr)) => {
+                Some(SuppliedValue::Expr(Expression::ArrayExpression(arr))) => {
                     let until = arr
                         .elements
                         .iter()
@@ -6213,11 +6359,13 @@ fn suppress_in_pattern(
                 _ => None,
             };
             for (i, el) in a.elements.iter().enumerate() {
-                let Some(el) = el.as_ref() else { continue };
+                let Some(el) = el.as_binding_pattern() else {
+                    continue;
+                };
                 let at = items
                     .and_then(|arr| arr.get(i))
                     .and_then(|e| e.as_expression());
-                suppress_in_pattern(el, at, out);
+                suppress_in_pattern(el, at.map(SuppliedValue::Expr), out);
             }
         }
     }
@@ -6233,10 +6381,17 @@ fn suppress_in_pattern(
 ///
 /// Only a literal object settles a spread. Anything else — an identifier, a call — may hold
 /// anything, and so may a literal carrying a key this cannot read.
+/// The property an object literal ends up holding for a name: a data property
+/// or a method-shaped one, which the newer AST keeps as separate node kinds.
+enum OwnedProperty<'b, 'a> {
+    Data(&'b oxc_ast::ast::ObjectProperty<'a>),
+    Method(&'b oxc_ast::ast::ObjectMethodProperty<'a>),
+}
+
 fn owned_property<'b, 'a>(
     obj: &'b oxc_ast::ast::ObjectExpression<'a>,
     name: &str,
-) -> Option<&'b oxc_ast::ast::ObjectProperty<'a>> {
+) -> Option<OwnedProperty<'b, 'a>> {
     for p in obj.properties.iter().rev() {
         match p {
             oxc_ast::ast::ObjectPropertyKind::SpreadProperty(s) => {
@@ -6244,9 +6399,25 @@ fn owned_property<'b, 'a>(
                     return None;
                 }
             }
+            oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => {
+                if m.key
+                    .static_name()
+                    .is_some_and(|n| n.as_js_str().as_str() == Some(name))
+                {
+                    return Some(OwnedProperty::Method(m));
+                }
+                if m.key.is_computed() && m.key.static_name().is_none() {
+                    return None;
+                }
+            }
             oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-                if op.key.static_name().as_deref() == Some(name) && !sets_the_prototype(op) {
-                    return Some(op);
+                if op
+                    .key
+                    .static_name()
+                    .is_some_and(|n| n.as_js_str().as_str() == Some(name))
+                    && !sets_the_prototype(op)
+                {
+                    return Some(OwnedProperty::Data(op));
                 }
                 // A computed key this cannot read might BE that name, and it is written past
                 // whatever the scan would otherwise hand back — `{x: 1, [k]: undefined}` ends
@@ -6254,7 +6425,7 @@ fn owned_property<'b, 'a>(
                 // `x: 1` suppressed a default the call really runs. A spread stopped the scan
                 // for exactly this reason and a computed key did not, which is the same rule
                 // with one of its two spellings missing.
-                if op.computed && op.key.static_name().is_none() {
+                if op.key.is_computed() && op.key.static_name().is_none() {
                     return None;
                 }
             }
@@ -6280,12 +6451,17 @@ fn property_certainly_absent(obj: &oxc_ast::ast::ObjectExpression<'_>, name: &st
         oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
             sets_the_prototype(op) && certainly_nullish(&op.value)
         }
+        oxc_ast::ast::ObjectPropertyKind::MethodProperty(_) => false,
         oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => false,
     });
     if !prototype_less {
         return false;
     }
     obj.properties.iter().all(|p| match p {
+        oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => m
+            .key
+            .static_name()
+            .is_some_and(|n| n.as_js_str().as_str().is_some_and(|k| k != name)),
         oxc_ast::ast::ObjectPropertyKind::SpreadProperty(s) => {
             !spread_may_define(&s.argument, name)
         }
@@ -6299,10 +6475,9 @@ fn property_certainly_absent(obj: &oxc_ast::ast::ObjectExpression<'_>, name: &st
             // than hidden: it is what makes this function state its own rule instead of being
             // correct by its caller's precondition. The same judgement round sixty-one made for
             // `setter_without_getter`, and no mutation of mine can tell the two apart.
-            match op.key.static_name() {
-                Some(k) => k != name,
-                None => false,
-            }
+            op.key
+                .static_name()
+                .is_some_and(|n| n.as_js_str().as_str().is_some_and(|k| k != name))
         }
     })
 }
@@ -6312,7 +6487,11 @@ fn property_certainly_absent(obj: &oxc_ast::ast::ObjectExpression<'_>, name: &st
 fn callee_is_a_concise_method(callee_expr: &Expression<'_>) -> bool {
     named_member(peel(callee_expr)).is_some_and(|(name, object)| {
         matches!(peel(object), Expression::ObjectExpression(o)
-            if owned_property(o, name.as_ref()).is_some_and(|op| op.method))
+        if owned_property(o, name.as_ref()).is_some_and(|op| matches!(
+            op,
+            OwnedProperty::Method(m)
+                if m.kind == oxc_ast::ast::ObjectMethodKind::Method
+        )))
     })
 }
 
@@ -6323,11 +6502,12 @@ fn callee_is_a_concise_method(callee_expr: &Expression<'_>) -> bool {
 /// the prototype setter as an own property had `(function ({__proto__: x = …}) {})({__proto__:
 /// null})` suppress a default that really runs.
 fn sets_the_prototype(op: &oxc_ast::ast::ObjectProperty<'_>) -> bool {
-    !op.computed
-        && !op.method
+    !op.key.is_computed()
         && !op.shorthand
-        && op.kind == oxc_ast::ast::PropertyKind::Init
-        && op.key.static_name().as_deref() == Some("__proto__")
+        && op
+            .key
+            .static_name()
+            .is_some_and(|n| n.as_js_str().as_str() == Some("__proto__"))
 }
 
 /// Whether spreading `e` could supply `name`.
@@ -6341,9 +6521,14 @@ fn spread_may_define(e: &Expression<'_>, name: &str) -> bool {
     };
     o.properties.iter().any(|p| match p {
         oxc_ast::ast::ObjectPropertyKind::SpreadProperty(s) => spread_may_define(&s.argument, name),
-        oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-            op.key.static_name().is_none_or(|n| n == name)
-        }
+        oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => op
+            .key
+            .static_name()
+            .is_none_or(|n| n.as_js_str().as_str() == Some(name)),
+        oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => m
+            .key
+            .static_name()
+            .is_none_or(|n| n.as_js_str().as_str() == Some(name)),
     })
 }
 
@@ -6385,7 +6570,7 @@ fn suppress_in_strings(
                 if q.value.cooked.is_none() {
                     continue;
                 }
-                if let Some(BP::AssignmentPattern(p)) = el.as_ref() {
+                if let Some(BP::AssignmentPattern(p)) = el.as_binding_pattern() {
                     out.push(p.right.span());
                 }
             }
@@ -7363,7 +7548,7 @@ impl AllBindings {
         };
         let mut raised = false;
         for (i, el) in pat.elements.iter().enumerate() {
-            let Some(el) = el else {
+            let Some(el) = el.as_assignment_target_maybe_default() else {
                 // An elision names no target, so there is nothing to walk — but it still
                 // consumes its position, which the index already accounts for.
                 continue;
@@ -7416,10 +7601,11 @@ impl AllBindings {
         if let Some((name, object)) = named_member(peel(callee_expr))
             && let Some(f) = match peel(object) {
                 Expression::ObjectExpression(o) => match owned_property(o, name.as_ref()) {
-                    Some(op) if op.kind == oxc_ast::ast::PropertyKind::Get => match &op.value {
-                        Expression::FunctionExpression(f) => Some(&**f),
-                        _ => None,
-                    },
+                    Some(OwnedProperty::Method(m))
+                        if m.kind == oxc_ast::ast::ObjectMethodKind::Get =>
+                    {
+                        Some(&*m.value)
+                    }
                     _ => None,
                 },
                 // …and a class's STATIC getter is the same shape on the class object. The
@@ -7539,26 +7725,44 @@ impl AllBindings {
                 // Exactly the same shape as `async`, which runs synchronously as far as its
                 // first `await` — a synchronous region that is a prefix of the callee rather
                 // than all of it, which is what this list is for.
-                Expression::FunctionExpression(f) if f.generator => {
+                InvokedCallee::Function(f) if f.generator => {
                     self.iife.push((f.span, vec![f.params.span]));
                     true
                 }
-                Expression::FunctionExpression(f) => {
+                InvokedCallee::Function(f) => {
                     self.iife.push((
                         f.span,
-                        synchronous_until(f.r#async, f.span, f.body.as_deref()),
+                        synchronous_until(f.r#async, f.span, f.body.as_deref(), None),
                     ));
                     true
                 }
-                Expression::ArrowFunctionExpression(f) => {
-                    self.iife
-                        .push((f.span, synchronous_until(f.r#async, f.span, Some(&f.body))));
+                InvokedCallee::Expression(Expression::FunctionExpression(f)) if f.generator => {
+                    self.iife.push((f.span, vec![f.params.span]));
+                    true
+                }
+                InvokedCallee::Expression(Expression::FunctionExpression(f)) => {
+                    self.iife.push((
+                        f.span,
+                        synchronous_until(f.r#async, f.span, f.body.as_deref(), None),
+                    ));
+                    true
+                }
+                InvokedCallee::Expression(Expression::ArrowFunctionExpression(f)) => {
+                    self.iife.push((
+                        f.span,
+                        synchronous_until(
+                            f.r#async,
+                            f.span,
+                            f.get_function_body(),
+                            f.get_expression(),
+                        ),
+                    ));
                     true
                 }
                 // `new (class { constructor(){ … } })()` runs user code now, exactly as an
                 // IIFE does. Only under `new`: calling a class throws, so the body runs on no
                 // path.
-                Expression::ClassExpression(c) if constructs => {
+                InvokedCallee::Expression(Expression::ClassExpression(c)) if constructs => {
                     self.constructing.push(c.span);
                     true
                 }
@@ -7709,7 +7913,12 @@ impl AllBindings {
                 if let Some(q) = template {
                     self.visit_template_literal(q);
                 }
-                self.visit_expression(callee);
+                match callee {
+                    InvokedCallee::Expression(e) => self.visit_expression(e),
+                    InvokedCallee::Function(f) => {
+                        self.visit_function(f, oxc_syntax::scope::ScopeFlags::Function)
+                    }
+                }
                 self.unreachable -= 1;
                 return true;
             }
@@ -7767,7 +7976,12 @@ impl AllBindings {
         );
         let restore = self.suppressed_defaults.len();
         self.suppressed_defaults.extend(suppressed);
-        self.visit_expression(callee);
+        match callee {
+            InvokedCallee::Expression(e) => self.visit_expression(e),
+            InvokedCallee::Function(f) => {
+                self.visit_function(f, oxc_syntax::scope::ScopeFlags::Function)
+            }
+        }
         self.suppressed_defaults.truncate(restore);
         self.effects_land_at.pop();
         // Whatever a callee evaluates on the way to that function runs before the arguments and
@@ -8646,7 +8860,11 @@ impl<'a> Visit<'a> for AllBindings {
         self.hoists = true;
         self.visit_formal_parameters(&func.params);
         self.hoists = false;
-        self.visit_function_body(&func.body);
+        match (func.get_function_body(), func.get_expression()) {
+            (Some(body), _) => self.visit_function_body(body),
+            (None, Some(expression)) => self.visit_expression(expression),
+            _ => {}
+        }
         self.hoists = outer;
         self.fns.pop();
     }
@@ -8852,7 +9070,7 @@ impl<'a> Visit<'a> for AllBindings {
         // only the body, so `parse(current)` afterwards followed the stale alias and filed the
         // helper's fields under the response root. The wrong-node direction, from a hand-written
         // visitor that enumerated the parts of a class it happened to think of.
-        if let Some(heritage) = class.super_class.as_ref() {
+        if let Some(heritage) = class.heritage_expression().as_ref() {
             self.visit_expression(heritage);
             // …and a heritage that is not a constructor rejects the class the moment it is
             // DEFINED, so nothing in the body runs — not a computed key, not a static
@@ -8908,11 +9126,15 @@ impl<'a> Visit<'a> for AllBindings {
             .body
             .iter()
             .filter_map(|el| match el {
-                oxc_ast::ast::ClassElement::MethodDefinition(m) if m.computed => Some(m.key.span()),
-                oxc_ast::ast::ClassElement::PropertyDefinition(p) if p.computed => {
+                oxc_ast::ast::ClassElement::MethodDefinition(m) if m.key.is_computed() => {
+                    Some(m.key.span())
+                }
+                oxc_ast::ast::ClassElement::PropertyDefinition(p) if p.key.is_computed() => {
                     Some(p.key.span())
                 }
-                oxc_ast::ast::ClassElement::AccessorProperty(p) if p.computed => Some(p.key.span()),
+                oxc_ast::ast::ClassElement::AccessorProperty(p) if p.key.is_computed() => {
+                    Some(p.key.span())
+                }
                 _ => None,
             })
             .collect();
@@ -9014,7 +9236,7 @@ impl<'a> Visit<'a> for AllBindings {
                 })
             })
             .flatten();
-        let ctor_last = constructed && class.super_class.is_none();
+        let ctor_last = constructed && class.heritage_expression().is_none();
         // Reordering the WALK is not enough on its own: effectiveness is decided by position,
         // and a field written after the constructor is textually after the read inside it. So
         // everything else in the class also declares that it precedes the part of the
@@ -9035,7 +9257,7 @@ impl<'a> Visit<'a> for AllBindings {
                     }
                     _ => None,
                 })?;
-                if class.super_class.is_none() {
+                if class.heritage_expression().is_none() {
                     return Some(ctor.value.span);
                 }
                 // A DERIVED class initializes its fields the moment `super()` returns, so they
@@ -9097,7 +9319,7 @@ impl<'a> Visit<'a> for AllBindings {
                 // A computed METHOD key is evaluated in the same phase as any other, and it is
                 // the spelling the reported case used — the field walk below never sees one.
                 oxc_ast::ast::ClassElement::MethodDefinition(m)
-                    if m.computed && !static_spans.is_empty() =>
+                    if m.key.is_computed() && !static_spans.is_empty() =>
                 {
                     self.runs_before.push(static_spans.clone());
                     self.visit_property_key(&m.key);
@@ -9106,7 +9328,7 @@ impl<'a> Visit<'a> for AllBindings {
                 }
                 oxc_ast::ast::ClassElement::PropertyDefinition(p) => {
                     self.visit_field_at_definition(
-                        p.computed,
+                        p.key.is_computed(),
                         p.r#static,
                         &p.key,
                         p.value.as_ref(),
@@ -9129,7 +9351,7 @@ impl<'a> Visit<'a> for AllBindings {
                 // costs each time one is missed.
                 oxc_ast::ast::ClassElement::AccessorProperty(p) => {
                     self.visit_field_at_definition(
-                        p.computed,
+                        p.key.is_computed(),
                         p.r#static,
                         &p.key,
                         p.value.as_ref(),
@@ -9619,7 +9841,7 @@ fn read_key(call: &CallExpression<'_>) -> Option<String> {
 fn assigned_names(src: &str, param: &str) -> (HashMap<String, Vec<(String, String)>>, bool) {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, src);
-    if ret.panicked {
+    if ret.fatal_error {
         return (HashMap::new(), false);
     }
     struct Finder<'s> {
@@ -10025,7 +10247,7 @@ fn discriminated_children(
 ) -> Option<Vec<ParsedField>> {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, body_src);
-    if ret.panicked {
+    if ret.fatal_error {
         return None;
     }
 
@@ -10302,7 +10524,7 @@ fn discriminated_children(
 fn returned_names(src: &str) -> (std::collections::HashSet<String>, bool) {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, src);
-    if ret.panicked {
+    if ret.fatal_error {
         return (Default::default(), false);
     }
     struct Returns {
@@ -10851,8 +11073,12 @@ fn expression_throws(e: &Expression<'_>) -> bool {
         Expression::ObjectExpression(o) => o.properties.iter().any(|p| match p {
             oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => expression_throws(&sp.argument),
             oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-                (op.computed && expression_throws(op.key.as_expression().unwrap_or(&op.value)))
+                (op.key.is_computed()
+                    && expression_throws(op.key.as_expression().unwrap_or(&op.value)))
                     || expression_throws(&op.value)
+            }
+            oxc_ast::ast::ObjectPropertyKind::MethodProperty(m) => {
+                m.key.is_computed() && m.key.as_expression().is_some_and(expression_throws)
             }
         }),
         _ => false,
@@ -10882,10 +11108,21 @@ fn expression_throws(e: &Expression<'_>) -> bool {
             return true;
         }
         return match invoked_callee(&t.tag) {
-            Expression::FunctionExpression(f) if !f.generator && !f.r#async => {
+            InvokedCallee::Function(f) if !f.generator && !f.r#async => {
                 f.body.as_ref().is_some_and(|b| throws_out(&b.statements))
             }
-            Expression::ArrowFunctionExpression(f) if !f.r#async => throws_out(&f.body.statements),
+            InvokedCallee::Expression(Expression::FunctionExpression(f))
+                if !f.generator && !f.r#async =>
+            {
+                f.body.as_ref().is_some_and(|b| throws_out(&b.statements))
+            }
+            InvokedCallee::Expression(Expression::ArrowFunctionExpression(f)) if !f.r#async => {
+                match (f.get_function_body(), f.get_expression()) {
+                    (Some(body), _) => throws_out(&body.statements),
+                    (None, Some(expression)) => expression_throws(expression),
+                    _ => false,
+                }
+            }
             _ => false,
         };
     }
@@ -10917,7 +11154,7 @@ fn single_quasi<'b>(t: &'b oxc_ast::ast::TemplateLiteral<'_>) -> Option<&'b str>
     t.quasis
         .first()
         .and_then(|q| q.value.cooked.as_ref())
-        .map(|c| c.as_str())
+        .and_then(|c| c.as_str())
 }
 
 /// Whether `t` is a test no value of it can make false, so the loop it controls necessarily
@@ -11129,20 +11366,16 @@ fn contains_exit_where(stmt: &Statement<'_>, throw_counts: bool, continue_counts
 /// The bound name and body source of a child callback, written either as
 /// `function (n) {…}` or as an arrow — including the expression-bodied `n => n.attrString(…)`.
 fn callback_scope<'c>(expr: &Expression<'_>, code: &'c str) -> Option<(String, &'c str, Span)> {
-    let (params, body) = match expr {
-        Expression::FunctionExpression(f) => {
-            (&f.params, f.body.as_ref()? as &oxc_ast::ast::FunctionBody)
-        }
-        Expression::ArrowFunctionExpression(f) => {
-            (&f.params, &f.body as &oxc_ast::ast::FunctionBody)
-        }
+    let (params, body_span) = match expr {
+        Expression::FunctionExpression(f) => (&f.params, f.body.as_ref()?.span),
+        Expression::ArrowFunctionExpression(f) => (&f.params, f.body.span()),
         _ => return None,
     };
     let param = params.items.first()?.pattern.get_identifier_name()?;
     Some((
         param.as_str().to_string(),
-        &code[body.span.start as usize..body.span.end as usize],
-        body.span,
+        &code[body_span.start as usize..body_span.end as usize],
+        body_span,
     ))
 }
 
@@ -11374,6 +11607,37 @@ mod tests {
                 .map(|c| c.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()),
             Some(vec!["type"]),
         );
+    }
+
+    #[test]
+    fn an_array_pattern_over_a_concise_method_throws_before_the_body() {
+        // A concise method is a function, and an array pattern cannot take a
+        // function apart. The binding throws before the body runs, while an
+        // object pattern over the same value binds properties it does not have.
+        let alloc = Allocator::default();
+        for (params, throws) in [("({m: []})", true), ("({m: {}})", false)] {
+            let code = format!("(function{params}{{}})({{ m(){{}} }});");
+            let ret = wa_oxc::parse_cjs(&alloc, &code);
+            let oxc_ast::ast::Statement::ExpressionStatement(stmt) = &ret.program.body[0] else {
+                panic!("expected a call statement in {code}");
+            };
+            let oxc_ast::ast::Expression::CallExpression(call) = &stmt.expression else {
+                panic!("expected a call in {code}");
+            };
+            let oxc_ast::ast::Expression::ParenthesizedExpression(p) = &call.callee else {
+                panic!("expected a parenthesized callee in {code}");
+            };
+            let oxc_ast::ast::Expression::FunctionExpression(f) = &p.expression else {
+                panic!("expected a function callee in {code}");
+            };
+            let pat = &f.params.items[0].pattern;
+            let arg = call.arguments[0].as_expression().expect("object argument");
+            assert_eq!(
+                pattern_binding_throws(pat, Some(arg), true),
+                throws,
+                "{code}"
+            );
+        }
     }
 
     #[test]

@@ -126,11 +126,12 @@ impl<'a> Visit<'a> for Collector {
         if let Some(member) = a.left.as_member_expression()
             && let Some(object) = as_identifier(member.object())
             && let Some(prop) = member.static_property_name()
+            && let Some(prop_str) = prop.as_str()
             && let Some(id) = as_identifier(&a.right)
         {
             self.exports.push(Export {
                 object: object.to_string(),
-                name: prop.to_string(),
+                name: prop_str.to_string(),
                 local: id.to_string(),
             });
         }

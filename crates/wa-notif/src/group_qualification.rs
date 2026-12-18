@@ -169,7 +169,7 @@ fn current_handler(source: &str) -> Result<bool, String> {
     }
     let alloc = oxc_allocator::Allocator::default();
     let parsed = wa_oxc::parse_cjs(&alloc, source);
-    if parsed.panicked || !parsed.errors.is_empty() {
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
         return Err("invalid group qualification source".into());
     }
     let mut probe = Probe {

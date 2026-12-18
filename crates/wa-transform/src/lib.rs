@@ -54,8 +54,8 @@ pub fn extract_module_definitions_checked(
 ) -> Result<Vec<ModuleDefinition>, Vec<String>> {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, code, SourceType::cjs()).parse();
-    if !ret.errors.is_empty() || ret.panicked {
-        let mut errors: Vec<String> = ret.errors.iter().map(ToString::to_string).collect();
+    if !ret.diagnostics.is_empty() || ret.fatal_error {
+        let mut errors: Vec<String> = ret.diagnostics.iter().map(ToString::to_string).collect();
         if errors.is_empty() {
             errors.push("parser did not complete".to_string());
         }
@@ -109,14 +109,16 @@ fn parse_define(call: &CallExpression) -> Option<ModuleDefinition> {
     let Some(Expression::StringLiteral(name_lit)) = call.arguments[0].as_expression() else {
         return None;
     };
-    let name = name_lit.value.to_string();
+    let name = name_lit.value.as_str()?.to_string();
 
     // Second arg: dependency array (string elements only; non-strings/holes skipped).
     let mut deps = Vec::new();
     if let Some(Expression::ArrayExpression(arr)) = call.arguments[1].as_expression() {
         for el in &arr.elements {
-            if let Some(Expression::StringLiteral(s)) = el.as_expression() {
-                deps.push(s.value.to_string());
+            if let Some(Expression::StringLiteral(s)) = el.as_expression()
+                && let Some(s) = s.value.as_str()
+            {
+                deps.push(s.to_string());
             }
         }
     }

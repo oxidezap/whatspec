@@ -225,7 +225,7 @@ impl<'a> ConstResolver<'a> {
 fn const_string_map(slice: &str, export: &str) -> Option<ConstMap> {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, slice);
-    if ret.panicked {
+    if ret.fatal_error {
         return None;
     }
     let mut collector = ConstCollector {
@@ -338,8 +338,10 @@ impl<'a> Visit<'a> for ConstCollector {
             let found = string_const_object(&a.right)
                 .map(Export::Inline)
                 .or_else(|| as_identifier(&a.right).map(|id| Export::Local(id.to_string())));
-            if let Some(export) = found {
-                match self.exports.entry(prop.to_string()) {
+            if let Some(export) = found
+                && let Some(prop_str) = prop.as_str()
+            {
+                match self.exports.entry(prop_str.to_string()) {
                     std::collections::hash_map::Entry::Vacant(e) => {
                         e.insert(Some(export));
                     }
@@ -391,7 +393,7 @@ pub(crate) fn extract_actions(
 ) -> Option<Vec<NotifActionDef>> {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, handler_slice);
-    if ret.panicked {
+    if ret.fatal_error {
         return None;
     }
     // Arms routinely delegate the bulk of their shape to a module-local helper
@@ -1228,7 +1230,11 @@ impl<'a> Visit<'a> for SwitchFinder<'_, 'a> {
             bindings: parameter_bindings(&function.params),
             constraints: Default::default(),
         };
-        nested.visit_function_body(&function.body);
+        match (function.get_function_body(), function.get_expression()) {
+            (Some(body), _) => nested.visit_function_body(body),
+            (None, Some(expression)) => nested.visit_expression(expression),
+            _ => {}
+        }
         if let Some(best) = nested.best {
             self.consider_other(best);
         }
@@ -2129,6 +2135,10 @@ fn arm_result_shapes_in<'b, 'a>(
 /// expression-bodied arrow (`p => userJidToUserWid(p.attrUserJid("jid"))`), whose body
 /// oxc stores as a lone `ExpressionStatement` rather than a `return`.
 fn fn_result_shapes<'b, 'a>(e: &'b Expression<'a>, base: &Scope<'b, 'a>) -> Vec<Shape<'b, 'a>> {
+    let mut e = e;
+    while let Expression::ParenthesizedExpression(p) = e {
+        e = &p.expression;
+    }
     if let Expression::ArrowFunctionExpression(arrow) = e
         && let Some(expr) = arrow.get_expression()
     {
@@ -2731,7 +2741,7 @@ fn expand_helper(
     let alloc = Allocator::default();
     let wrapped = apply_args(fn_src, arg_srcs);
     let ret = wa_oxc::parse_cjs(&alloc, &wrapped);
-    if ret.panicked {
+    if ret.fatal_error {
         return Vec::new();
     }
     let Some(func) = ret.program.body.iter().find_map(|s| match s {
@@ -2891,7 +2901,7 @@ fn inline_local(fn_src: &str, arg_srcs: &[String], def: &mut BranchFold, ctx: &A
     // resolves its parameter to nothing without this, and the field is lost.
     let wrapped = apply_args(fn_src, arg_srcs);
     let ret = wa_oxc::parse_cjs(&alloc, &wrapped);
-    if ret.panicked {
+    if ret.fatal_error {
         return;
     }
     let Some(func) = ret.program.body.iter().find_map(|s| match s {
@@ -3036,7 +3046,9 @@ fn function_body_of<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b [Statement<'a>]
     match e {
         Expression::ParenthesizedExpression(p) => function_body_of(&p.expression),
         Expression::FunctionExpression(f) => f.body.as_ref().map(|b| b.statements.as_slice()),
-        Expression::ArrowFunctionExpression(f) => Some(f.body.statements.as_slice()),
+        Expression::ArrowFunctionExpression(f) => {
+            f.get_function_body().map(|body| body.statements.as_slice())
+        }
         _ => None,
     }
 }
@@ -3187,7 +3199,7 @@ fn fold_object<'b, 'a>(
 fn const_value(e: &Expression) -> Option<NotifConstValue> {
     match e {
         Expression::BooleanLiteral(b) => Some(NotifConstValue::Bool(b.value)),
-        Expression::StringLiteral(s) => Some(NotifConstValue::Str(s.value.to_string())),
+        Expression::StringLiteral(s) => Some(NotifConstValue::Str(s.value.as_str()?.to_string())),
         // The minifier writes booleans as `!0` / `!1`.
         Expression::UnaryExpression(u) if u.operator == oxc_ast::ast::UnaryOperator::LogicalNot => {
             as_int(&u.argument).map(|n| NotifConstValue::Bool(n == 0))
@@ -3807,7 +3819,7 @@ fn collect_named_callback_fields(
     let alloc = Allocator::default();
     let wrapped = format!("({fn_src})");
     let ret = wa_oxc::parse_cjs(&alloc, &wrapped);
-    if ret.panicked {
+    if ret.fatal_error {
         return;
     }
     let Some(func) = ret.program.body.iter().find_map(|s| match s {
@@ -4053,28 +4065,34 @@ impl<'a> Visit<'a> for WriteNames<'_> {
                 let allocator = Allocator::default();
                 let wrapped = format!("({source})();");
                 let parsed = wa_oxc::parse_cjs(&allocator, &wrapped);
-                if parsed.errors.is_empty() {
+                if parsed.diagnostics.is_empty() {
                     self.visit_program(&parsed.program);
                 }
                 self.visiting.remove(name);
             }
             return;
         };
-        let (parameters, body, name, generator): (
+        let (parameters, body, expression_body, name, generator): (
             &oxc_ast::ast::FormalParameters<'a>,
             Option<&oxc_ast::ast::FunctionBody<'a>>,
+            Option<&Expression<'a>>,
             Option<&str>,
             bool,
         ) = match function {
             Expression::FunctionExpression(function) => (
                 &function.params,
                 function.body.as_ref().map(|body| body.as_ref()),
+                None,
                 function.id.as_ref().map(|id| id.name.as_str()),
                 function.generator,
             ),
-            Expression::ArrowFunctionExpression(function) => {
-                (&function.params, Some(&function.body), None, false)
-            }
+            Expression::ArrowFunctionExpression(function) => (
+                &function.params,
+                function.get_function_body(),
+                function.get_expression(),
+                None,
+                false,
+            ),
             _ => return,
         };
         let outer = self.shadowed.clone();
@@ -4104,10 +4122,14 @@ impl<'a> Visit<'a> for WriteNames<'_> {
             );
         }
         self.visit_formal_parameters(parameters);
-        if !generator && let Some(body) = body {
-            self.shadowed
-                .extend(wa_oxc::function_body_bindings(body, self.mode));
-            self.visit_function_body(body);
+        if !generator {
+            if let Some(body) = body {
+                self.shadowed
+                    .extend(wa_oxc::function_body_bindings(body, self.mode));
+                self.visit_function_body(body);
+            } else if let Some(expression) = expression_body {
+                self.visit_expression(expression);
+            }
         }
         self.shadowed = outer;
         self.mode = outer_mode;
@@ -4332,7 +4354,7 @@ fn extract_scoped_action_arm(
     source.push_str("});");
     let allocator = Allocator::default();
     let parsed = wa_oxc::parse_cjs(&allocator, &source);
-    if parsed.panicked || !parsed.errors.is_empty() {
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
         return extract_action_arm(wire_tag, run, ctx);
     }
     let [Statement::ExpressionStatement(statement)] = parsed.program.body.as_slice() else {
@@ -4396,4 +4418,21 @@ fn render_rewritten(source: &str, span: oxc_span::Span, rewrites: &Rewrites, out
         cursor = rewrite.span.end;
     }
     output.push_str(&source[cursor as usize..span.end as usize]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expression_bodied_iife_arrow_writes_are_collected() {
+        let allocator = oxc_allocator::Allocator::default();
+        let parsed = wa_oxc::parse_cjs(&allocator, r#"(() => x = changed)();"#);
+        let mut writes = WriteNames::default();
+        writes.visit_program(&parsed.program);
+        assert!(
+            writes.names.contains("x"),
+            "the immediately called arrow rebinds x, so its earlier value cannot be trusted"
+        );
+    }
 }

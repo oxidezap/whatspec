@@ -139,7 +139,7 @@ fn collect_arg_consts(defs: &[ModuleDefinition], source: &str) -> HashMap<String
         }
         let alloc = Allocator::default();
         let ret = wa_oxc::parse_cjs(&alloc, slice);
-        if ret.panicked {
+        if ret.fatal_error {
             continue;
         }
         let mut c = ArgCollector { agg: &mut agg };
@@ -222,7 +222,7 @@ fn collect_tag_consts(
         }
         let alloc = Allocator::default();
         let ret = wa_oxc::parse_cjs(&alloc, slice);
-        if ret.panicked {
+        if ret.fatal_error {
             continue;
         }
         let mut c = TagCollector {

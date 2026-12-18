@@ -416,7 +416,7 @@ fn is_dispatcher_candidate(slice: &str) -> bool {
 fn analyze_module(slice: &str) -> Option<Dispatch> {
     let alloc = Allocator::default();
     let ret = parse_cjs(&alloc, slice);
-    if ret.panicked {
+    if ret.fatal_error {
         return None;
     }
     let mut finder = Finder { dispatch: None };

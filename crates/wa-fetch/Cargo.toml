@@ -20,7 +20,8 @@ native = ["dep:ureq", "dep:rustls-rustcrypto", "dep:serde", "dep:wa-text"]
 # The published 0.0.2-alpha still uses vulnerable crypto-bigint 0.5. The
 # maintained upstream has migrated to the corrected RustCrypto generation.
 # Replace this revision with a release containing it once one is published.
-# Keep the lockfile MSRV-compatible; aes 0.9.3 needs Rust 1.89, unlike 0.9.2.
+# The workspace floor tracks the latest stable Rust, currently 1.100.1. oxc
+# sets the minimum at 1.98, and this crate follows the workspace floor.
 rustls-rustcrypto = { git = "https://github.com/RustCrypto/rustls-rustcrypto.git", rev = "70f76c039e587192688af18a80d5d6435dedaf22", optional = true }
 # Native cache only — manifest (de)serialization.
 serde = { workspace = true, optional = true }

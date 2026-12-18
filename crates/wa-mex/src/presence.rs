@@ -787,10 +787,18 @@ fn convert_props(obj: &ObjectExpression, depth: usize) -> Vec<Prop> {
     obj.properties
         .iter()
         .zip(pairs)
-        .map(|(p, paired)| match p {
+        .map(|(property, paired)| match property {
             ObjectPropertyKind::ObjectProperty(p) => match static_key(&p.key) {
                 Some(key) => {
-                    let value = accessor(p, paired).unwrap_or_else(|| convert(&p.value, depth));
+                    let value =
+                        accessor(property, paired).unwrap_or_else(|| convert(&p.value, depth));
+                    Prop::Key(key, value)
+                }
+                None => Prop::Unreadable,
+            },
+            ObjectPropertyKind::MethodProperty(p) => match static_key(&p.key) {
+                Some(key) => {
+                    let value = accessor(property, paired).unwrap_or(Value::Dropped);
                     Prop::Key(key, value)
                 }
                 None => Prop::Unreadable,
@@ -856,7 +864,7 @@ fn destructured_values(
         oxc_ast::ast::BindingPattern::ArrayPattern(array) => {
             let items = source.as_ref().map(|source| scopes.resolve(source, 0));
             for (index, element) in array.elements.iter().enumerate() {
-                let Some(element) = element else {
+                let Some(element) = element.as_binding_pattern() else {
                     continue;
                 };
                 // Only a literal array reads by position: a spread inside one
@@ -919,8 +927,10 @@ fn collect_rest_names(pattern: &oxc_ast::ast::BindingPattern, out: &mut Vec<Stri
             }
         }
         oxc_ast::ast::BindingPattern::ArrayPattern(array) => {
-            for element in array.elements.iter().flatten() {
-                collect_rest_names(element, out);
+            for element in &array.elements {
+                if let Some(pattern) = element.as_binding_pattern() {
+                    collect_rest_names(pattern, out);
+                }
             }
             if let Some(rest) = &array.rest {
                 for ident in rest.argument.get_binding_identifiers() {
@@ -939,19 +949,22 @@ fn collect_rest_names(pattern: &oxc_ast::ast::BindingPattern, out: &mut Vec<Stri
 /// that are not the function they are written as: `JSON.stringify` calls a
 /// getter and writes what it RETURNS, which is a body this pass does not read,
 /// and a set-only property reads as `undefined`, which is no key at all.
-fn accessor(property: &oxc_ast::ast::ObjectProperty, paired: bool) -> Option<Value> {
-    match property.kind {
-        oxc_ast::ast::PropertyKind::Get => Some(Value::Getter),
-        // A setter beside a getter of the same name is one accessor with both
-        // halves, and `JSON.stringify` reads the getter half. A set-ONLY
-        // property reads as `undefined` and is no key on the wire - and it
-        // stays that way through a write, which is what `Dropped` says and a
-        // bare `undefined` does not.
-        oxc_ast::ast::PropertyKind::Set => match paired {
-            true => Some(Value::Getter),
-            false => Some(Value::WriteOnly),
+fn accessor(property: &ObjectPropertyKind, paired: bool) -> Option<Value> {
+    match property {
+        ObjectPropertyKind::MethodProperty(method) => match method.kind {
+            oxc_ast::ast::ObjectMethodKind::Get => Some(Value::Getter),
+            // A setter beside a getter of the same name is one accessor with both
+            // halves, and `JSON.stringify` reads the getter half. A set-ONLY
+            // property reads as `undefined` and is no key on the wire - and it
+            // stays that way through a write, which is what `Dropped` says and a
+            // bare `undefined` does not.
+            oxc_ast::ast::ObjectMethodKind::Set => match paired {
+                true => Some(Value::Getter),
+                false => Some(Value::WriteOnly),
+            },
+            oxc_ast::ast::ObjectMethodKind::Method => None,
         },
-        oxc_ast::ast::PropertyKind::Init => None,
+        _ => None,
     }
 }
 
@@ -968,6 +981,7 @@ fn spread_keys(object: &ObjectExpression) -> Option<Vec<String>> {
     for property in &object.properties {
         match property {
             ObjectPropertyKind::ObjectProperty(p) => keys.push(static_key(&p.key)?),
+            ObjectPropertyKind::MethodProperty(p) => keys.push(static_key(&p.key)?),
             ObjectPropertyKind::SpreadProperty(spread) => match &spread.argument {
                 Expression::ObjectExpression(inner) => keys.extend(spread_keys(inner)?),
                 other if spreads_nothing(other) => {}
@@ -979,18 +993,32 @@ fn spread_keys(object: &ObjectExpression) -> Option<Vec<String>> {
 }
 
 fn accessor_pairs(object: &ObjectExpression) -> Vec<bool> {
-    use oxc_ast::ast::PropertyKind;
-    let mut standing: HashMap<String, PropertyKind> = HashMap::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Standing {
+        Init,
+        Get,
+        Set,
+    }
+    let mut standing: HashMap<String, Standing> = HashMap::new();
     object
         .properties
         .iter()
         .map(|property| {
-            let ObjectPropertyKind::ObjectProperty(p) = property else {
-                // A spread writes keys of its own over what stands: the ones it
-                // names when they can be read, and any of them when they
-                // cannot. Either way a setter below it is no longer completing
-                // the getter above.
-                if let ObjectPropertyKind::SpreadProperty(spread) = property {
+            let (kind, key) = match property {
+                ObjectPropertyKind::ObjectProperty(p) => (Standing::Init, static_key(&p.key)),
+                ObjectPropertyKind::MethodProperty(p) => {
+                    let kind = match p.kind {
+                        oxc_ast::ast::ObjectMethodKind::Get => Standing::Get,
+                        oxc_ast::ast::ObjectMethodKind::Set => Standing::Set,
+                        oxc_ast::ast::ObjectMethodKind::Method => Standing::Init,
+                    };
+                    (kind, static_key(&p.key))
+                }
+                ObjectPropertyKind::SpreadProperty(spread) => {
+                    // A spread writes keys of its own over what stands: the ones it
+                    // names when they can be read, and any of them when they
+                    // cannot. Either way a setter below it is no longer completing
+                    // the getter above.
                     match &spread.argument {
                         Expression::ObjectExpression(inner) => match spread_keys(inner) {
                             Some(keys) => {
@@ -1006,18 +1034,18 @@ fn accessor_pairs(object: &ObjectExpression) -> Vec<bool> {
                         other if spreads_nothing(other) => {}
                         _ => standing.clear(),
                     }
+                    return false;
                 }
-                return false;
             };
-            let Some(key) = static_key(&p.key) else {
+            let Some(key) = key else {
                 return false;
             };
             let before = standing.get(&key).copied();
-            let paired = p.kind == PropertyKind::Set && before == Some(PropertyKind::Get);
+            let paired = kind == Standing::Set && before == Some(Standing::Get);
             // A getter and a setter of one name are halves of one accessor, so
             // neither replaces the other; anything else replaces what stood.
-            let now = match (before, p.kind) {
-                (Some(PropertyKind::Set), PropertyKind::Get) => PropertyKind::Get,
+            let now = match (before, kind) {
+                (Some(Standing::Set), Standing::Get) => Standing::Get,
                 (_, kind) => kind,
             };
             standing.insert(key, now);
@@ -1029,7 +1057,9 @@ fn accessor_pairs(object: &ObjectExpression) -> Vec<bool> {
 fn static_key(key: &PropertyKey) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
-        PropertyKey::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        PropertyKey::StringLiteral(s) | PropertyKey::StaticStringLiteral(s) => {
+            Some(s.value.as_str()?.to_string())
+        }
         _ => None,
     }
 }
@@ -1886,7 +1916,10 @@ fn collect_assignment_target_names(target: &oxc_ast::ast::AssignmentTarget, out:
             }
         }
         T::ArrayAssignmentTarget(a) => {
-            for element in a.elements.iter().flatten() {
+            for element in &a.elements {
+                let Some(element) = element.as_assignment_target_maybe_default() else {
+                    continue;
+                };
                 match element {
                     D::AssignmentTargetWithDefault(d) => {
                         collect_assignment_target_names(&d.binding, out);
@@ -2268,6 +2301,9 @@ fn collect_handed_over(expr: &Expression, out: &mut Vec<String>, depth: usize) {
                     ObjectPropertyKind::ObjectProperty(p) => {
                         collect_handed_over(&p.value, out, next)
                     }
+                    // A method body is not walked for handed-over names: a
+                    // function-valued property fell into the catch-all below.
+                    ObjectPropertyKind::MethodProperty(_) => {}
                     ObjectPropertyKind::SpreadProperty(s) => {
                         collect_handed_over(&s.argument, out, next)
                     }
@@ -2408,9 +2444,11 @@ fn argument_value(argument: &Argument, scopes: &Scopes, settled: Option<Value>) 
 fn computed_key<'b, 'a>(element: &'b oxc_ast::ast::ClassElement<'a>) -> Option<&'b Expression<'a>> {
     use oxc_ast::ast::ClassElement as E;
     match element {
-        E::MethodDefinition(method) if method.computed => method.key.as_expression(),
-        E::PropertyDefinition(property) if property.computed => property.key.as_expression(),
-        E::AccessorProperty(property) if property.computed => property.key.as_expression(),
+        E::MethodDefinition(method) if method.key.is_computed() => method.key.as_expression(),
+        E::PropertyDefinition(property) if property.key.is_computed() => {
+            property.key.as_expression()
+        }
+        E::AccessorProperty(property) if property.key.is_computed() => property.key.as_expression(),
         _ => None,
     }
 }
@@ -2478,7 +2516,7 @@ fn optional_member_path<'b, 'a>(expr: &'b Expression<'a>) -> Option<(&'b str, Ve
         return None;
     };
     let member = chain.expression.member_expression()?;
-    let mut path = vec![member.static_property_name()?.to_string()];
+    let mut path = vec![member.static_property_name()?.as_str()?.to_string()];
     let base = base_of(member.object(), &mut path)?;
     path.reverse();
     Some((base, path))
@@ -2519,7 +2557,7 @@ fn base_of<'b, 'a>(expr: &'b Expression<'a>, path: &mut Vec<String>) -> Option<&
 /// `v[0]`. Anything computed at run time names a key this pass cannot read.
 fn literal_key(expr: &Expression) -> Option<String> {
     match expr {
-        Expression::StringLiteral(s) => Some(s.value.as_str().to_string()),
+        Expression::StringLiteral(s) => Some(s.value.as_str()?.to_string()),
         // A number names a key by the string JS turns it into, and the two
         // languages do not spell every number alike (`1e21` is
         // `"1000000000000000000000"` here and `"1e+21"` there). Only whole
@@ -2912,6 +2950,10 @@ struct CallSiteCollector<'d> {
     /// How many branching statements enclose the node being visited. A write
     /// inside one may not run before the call; a write at zero does.
     diag: &'d mut PresenceDiagnostics,
+    /// The kind of the variable declaration being walked. Declarators no
+    /// longer carry it themselves, so the declaration visitor records it
+    /// where a destructured declarator needs to know whether it was `var`.
+    decl_kind: Option<oxc_ast::ast::VariableDeclarationKind>,
 }
 
 impl<'a> Visit<'a> for CallSiteCollector<'_> {
@@ -2972,13 +3014,33 @@ impl<'a> Visit<'a> for CallSiteCollector<'_> {
         func: &oxc_ast::ast::ArrowFunctionExpression<'a>,
     ) {
         let invoked = std::mem::take(&mut self.invoked);
-        self.scopes.push(hoisted_vars(&func.body));
+        self.scopes.push(match &func.body {
+            oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => hoisted_vars(body),
+            _ => HashMap::new(),
+        });
         self.bind_params(&func.params);
         self.suspends = invoked && func.r#async;
         let outer = std::mem::take(&mut self.suspend_on_await);
-        match invoked {
-            true => walk::walk_arrow_function_expression(self, func),
-            false => self.read_until_it_settles(|v| walk::walk_arrow_function_expression(v, func)),
+        match (invoked, func.get_function_body(), func.get_expression()) {
+            (true, None, Some(expression)) if self.suspends => {
+                // An expression body never reaches `visit_statements`, where
+                // the suspension split lives. Walk it under that split: writes
+                // before the first `await` stand, writes after it join as a
+                // branch, exactly as a statement list would.
+                walk::walk_formal_parameters(self, &func.params);
+                self.suspend_on_await = true;
+                self.visit_expression(expression);
+                self.suspend_on_await = false;
+                let opened = std::mem::take(&mut self.suspended);
+                for _ in 0..opened {
+                    let exits = self.scopes.take_branch();
+                    self.scopes.join_all_arms(vec![exits], false);
+                }
+            }
+            (true, _, _) => walk::walk_arrow_function_expression(self, func),
+            (false, _, _) => {
+                self.read_until_it_settles(|v| walk::walk_arrow_function_expression(v, func))
+            }
         }
         self.suspends = false;
         self.suspend_on_await = outer;
@@ -3541,12 +3603,18 @@ impl<'a> Visit<'a> for CallSiteCollector<'_> {
         self.scopes.join_arms(first, second);
     }
 
+    fn visit_variable_declaration(&mut self, decl: &oxc_ast::ast::VariableDeclaration<'a>) {
+        let outer = self.decl_kind.replace(decl.kind);
+        walk::walk_variable_declaration(self, decl);
+        self.decl_kind = outer;
+    }
+
     fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
         // A destructured declaration binds names the same way, and an unbound one
         // falls through to an enclosing scope: `let {x} = opts` beside an outer
         // `x` would otherwise resolve to the outer value. What it extracts is not
         // modelled, so those names are passthroughs.
-        let function_scoped = d.kind.is_var();
+        let function_scoped = self.decl_kind.is_some_and(|kind| kind.is_var());
         if d.id.get_identifier_name().is_none() {
             for ident in d.id.get_binding_identifiers() {
                 // Where a plain `var` lands: a block does not hold it, so a
@@ -3729,10 +3797,13 @@ impl<'a> Visit<'a> for CallSiteCollector<'_> {
             other => {
                 if let Some(member) = other.as_member_expression() {
                     let mut path = Vec::new();
-                    let named = member.static_property_name().and_then(|key| {
-                        path.push(key.to_string());
-                        base_of(member.object(), &mut path).map(|base| base.to_string())
-                    });
+                    let named = member
+                        .static_property_name()
+                        .and_then(|key| key.as_str())
+                        .and_then(|key_str| {
+                            path.push(key_str.to_string());
+                            base_of(member.object(), &mut path).map(|base| base.to_string())
+                        });
                     match named {
                         Some(base) => {
                             let owner = self.scopes.alias_target(&base, 0);
@@ -4062,7 +4133,7 @@ impl CallSiteCollector<'_> {
     /// its static fields.
     fn visit_class_definition<'a>(&mut self, class: &oxc_ast::ast::Class<'a>) {
         use oxc_ast::ast::ClassElement as E;
-        if let Some(super_class) = &class.super_class {
+        if let Some(super_class) = &class.heritage_expression() {
             self.visit_expression(super_class);
         }
         // Every computed name first, in source order, and only then the elements
@@ -4190,15 +4261,11 @@ impl CallSiteCollector<'_> {
         for (property, paired) in object.properties.iter().zip(pairs) {
             match property {
                 ObjectPropertyKind::ObjectProperty(p) => {
-                    let key = match &p.key {
-                        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
-                        PropertyKey::StringLiteral(lit) => Some(lit.value.as_str().to_string()),
-                        _ => None,
-                    };
+                    let key = static_key(&p.key);
                     // A computed key is an expression of its own, and it runs
                     // before the value beside it: `{[(x = void 0, "z")]: 1, a:
                     // x}` clears `x` before `a` reads it.
-                    if p.computed
+                    if p.key.is_computed()
                         && let Some(key) = p.key.as_expression()
                     {
                         self.visit_expression(key);
@@ -4230,7 +4297,26 @@ impl CallSiteCollector<'_> {
                         }
                         value => self.visit_expression(value),
                     }
-                    let value = accessor(p, paired).unwrap_or_else(|| self.hold(&p.value));
+                    let value = accessor(property, paired).unwrap_or_else(|| self.hold(&p.value));
+                    props.push(match key {
+                        Some(key) => Prop::Key(key, value),
+                        None => Prop::Unreadable,
+                    });
+                }
+                ObjectPropertyKind::MethodProperty(p) => {
+                    let key = static_key(&p.key);
+                    if p.key.is_computed()
+                        && let Some(key_expression) = p.key.as_expression()
+                    {
+                        self.visit_expression(key_expression);
+                    }
+                    // A method body does not run when the object is built, so
+                    // what it writes is held back and joined once the object is
+                    // built, where a later call could have made it.
+                    self.scopes.enter_branch();
+                    self.visit_function(&p.value, oxc_syntax::scope::ScopeFlags::empty());
+                    deferred.extend(self.scopes.take_branch());
+                    let value = accessor(property, paired).unwrap_or(Value::Dropped);
                     props.push(match key {
                         Some(key) => Prop::Key(key, value),
                         None => Prop::Unreadable,
@@ -4348,7 +4434,16 @@ impl CallSiteCollector<'_> {
                     match property {
                         ObjectPropertyKind::ObjectProperty(p) => {
                             let key = static_key(&p.key);
-                            let value = accessor(p, paired).unwrap_or_else(|| self.hold(&p.value));
+                            let value =
+                                accessor(property, paired).unwrap_or_else(|| self.hold(&p.value));
+                            props.push(match key {
+                                Some(key) => Prop::Key(key, value),
+                                None => Prop::Unreadable,
+                            });
+                        }
+                        ObjectPropertyKind::MethodProperty(p) => {
+                            let key = static_key(&p.key);
+                            let value = accessor(property, paired).unwrap_or(Value::Dropped);
                             props.push(match key {
                                 Some(key) => Prop::Key(key, value),
                                 None => Prop::Unreadable,
@@ -4613,6 +4708,7 @@ pub(crate) fn variables_presence_with_transports(
             replaying: false,
             variable_arguments: Vec::new(),
             diag,
+            decl_kind: None,
         };
         collector.visit_program(&ret.program);
         unreadable_sites += collector.unreadable_sites;
@@ -6888,6 +6984,20 @@ mod tests {
         let after = r#"function f(){var x;(async function(){q(),await q(),x=!0})();return o("C").fetchQuery(n("WAWebFooQuery.graphql"),{a:x})}"#;
         let (tree, _) = presence_of(after, &["a"]);
         assert_eq!(at(&tree, "a"), VariablePresence::Conditional);
+    }
+
+    #[test]
+    fn an_expression_bodied_async_arrow_suspends_at_its_await() {
+        // The concise body never reaches `visit_statements`, where the
+        // suspension split lives. A write after the `await` has not run when
+        // the call returns, and one before it has.
+        let after = r#"function f(){var x;(async()=> (await q(), x=!0))();return o("C").fetchQuery(n("WAWebFooQuery.graphql"),{a:x})}"#;
+        let (tree, _) = presence_of(after, &["a"]);
+        assert_eq!(at(&tree, "a"), VariablePresence::Conditional);
+
+        let before = r#"function f(){var x;(async()=> (x=!0, await q()))();return o("C").fetchQuery(n("WAWebFooQuery.graphql"),{a:x})}"#;
+        let (tree, _) = presence_of(before, &["a"]);
+        assert_eq!(at(&tree, "a"), VariablePresence::Always);
     }
 
     #[test]

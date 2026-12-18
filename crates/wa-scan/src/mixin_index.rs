@@ -319,8 +319,9 @@ impl<'a> Visit<'a> for FragmentVisitor<'_> {
             && let Some(prop) = m.static_property_name()
             && prop.starts_with("merge")
             && prop.contains("Mixin")
+            && let Some(prop_str) = prop.as_str()
         {
-            self.merge_fn = Some(prop.to_string());
+            self.merge_fn = Some(prop_str.to_string());
         }
         walk::walk_assignment_expression(self, assign);
     }

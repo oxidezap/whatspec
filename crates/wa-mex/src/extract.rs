@@ -678,7 +678,7 @@ impl<'a> Visit<'a> for ExportsStringCollector {
     fn visit_assignment_expression(&mut self, n: &AssignmentExpression<'a>) {
         if self.value.is_none()
             && let Some(member) = n.left.as_member_expression()
-            && member.static_property_name() == Some(EXPORTS_PROP)
+            && member.static_property_name().and_then(|n| n.as_str()) == Some(EXPORTS_PROP)
             && let Some(s) = as_string_lit(&n.right)
         {
             self.value = Some(s.to_string());

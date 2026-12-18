@@ -572,7 +572,10 @@ impl<'a> Visit<'a> for ScopeBuilder {
     }
 
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
-        let span = (arrow.body.span.start as usize, arrow.body.span.end as usize);
+        let span = (
+            arrow.body.span().start as usize,
+            arrow.body.span().end as usize,
+        );
         if arrow.r#async {
             self.scope.non_sync_functions.insert(span);
         }
@@ -921,7 +924,7 @@ fn relative_arg_path_with(
         let mut cur = e;
         while let Some(m) = cur.as_member_expression() {
             let prop = m.static_property_name()?;
-            keys.push(prop.to_string());
+            keys.push(prop.as_str()?.to_string());
             cur = m.object();
         }
         keys.reverse();
@@ -2651,8 +2654,10 @@ impl<'a> Visit<'a> for ExportFnFinder<'_> {
                     .visible_function(id.name.as_str(), Some(assign.span.start as usize)),
                 _ => None,
             };
-            if let Some(b) = body {
-                self.out.push((prop.to_string(), b));
+            if let Some(b) = body
+                && let Some(prop_str) = prop.as_str()
+            {
+                self.out.push((prop_str.to_string(), b));
             }
         }
         walk::walk_assignment_expression(self, assign);

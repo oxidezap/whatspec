@@ -780,8 +780,9 @@ impl<'a> Visit<'a> for IdentCollector {
             && prop != PROP_INTERNAL_SPEC
             && prop != PROP_INTERNAL_DEFAULTS
             && prop != PROP_NAME
+            && let Some(prop_str) = prop.as_str()
         {
-            self.names.push(rename(prop).to_string());
+            self.names.push(rename(prop_str).to_string());
         }
         walk::walk_assignment_expression(self, n);
     }
@@ -859,10 +860,11 @@ impl<'a> Visit<'a> for AliasMatchCollector {
             .left
             .as_member_expression()
             .and_then(|m| m.static_property_name())
+            && let Some(prop_str) = prop.as_str()
             && let Some(right) = as_identifier(&n.right)
         {
             self.matches
-                .push((rename(prop).to_string(), right.to_string()));
+                .push((rename(prop_str).to_string(), right.to_string()));
         }
         walk::walk_assignment_expression(self, n);
     }
@@ -874,7 +876,7 @@ struct ContentsCollector {
 impl<'a> Visit<'a> for ContentsCollector {
     fn visit_assignment_expression(&mut self, n: &AssignmentExpression<'a>) {
         if let Some(member) = n.left.as_member_expression()
-            && member.static_property_name() == Some(PROP_INTERNAL_SPEC)
+            && member.static_property_name().and_then(|n| n.as_str()) == Some(PROP_INTERNAL_SPEC)
             && let (Some(obj_name), Expression::ObjectExpression(obj)) =
                 (as_identifier(member.object()), &n.right)
         {
@@ -893,7 +895,8 @@ struct DefaultsCollector {
 impl<'a> Visit<'a> for DefaultsCollector {
     fn visit_assignment_expression(&mut self, n: &AssignmentExpression<'a>) {
         if let Some(member) = n.left.as_member_expression()
-            && member.static_property_name() == Some(PROP_INTERNAL_DEFAULTS)
+            && member.static_property_name().and_then(|n| n.as_str())
+                == Some(PROP_INTERNAL_DEFAULTS)
             && let (Some(obj_name), Expression::ObjectExpression(obj)) =
                 (as_identifier(member.object()), &n.right)
         {
@@ -926,12 +929,15 @@ fn parse_defaults(obj: &ObjectExpression) -> HashMap<String, String> {
 fn resolve_default(expr: &Expression) -> Option<String> {
     // An enum default references a variant: the bare last property name is the token.
     if let Some(member) = expr.as_member_expression() {
-        return member.static_property_name().map(str::to_string);
+        return member
+            .static_property_name()
+            .and_then(|n| n.as_str())
+            .map(str::to_string);
     }
     match expr {
         Expression::NumericLiteral(n) => Some(format_number(n.value)),
         Expression::BooleanLiteral(b) => Some(b.value.to_string()),
-        Expression::StringLiteral(s) => Some(s.value.to_string()),
+        Expression::StringLiteral(s) => Some(s.value.as_str()?.to_string()),
         Expression::UnaryExpression(u) => {
             let Expression::NumericLiteral(n) = &u.argument else {
                 return None;
