@@ -79,7 +79,7 @@ pub(crate) fn build_pass(
 fn find_send_parser_ref(slice: &str) -> Option<String> {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, slice);
-    if ret.panicked {
+    if ret.fatal_error {
         return None;
     }
     let mut finder = SendFinder { target: None };

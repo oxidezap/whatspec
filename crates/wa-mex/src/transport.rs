@@ -149,8 +149,14 @@ impl<'a> Visit<'a> for BindingWrites {
     ) {
         let outer = self.shadowed.clone();
         let mode = self.mode;
-        self.mode = self.mode.for_body(&function.body);
-        self.mask(&function.params, Some(&function.body));
+        let body = match &function.body {
+            oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => Some(body.as_ref()),
+            _ => None,
+        };
+        if let Some(body) = body {
+            self.mode = self.mode.for_body(body);
+        }
+        self.mask(&function.params, body);
         walk::walk_arrow_function_expression(self, function);
         self.shadowed = outer;
         self.mode = mode;
@@ -275,8 +281,14 @@ pub(crate) fn module_loader_calls(program: &oxc_ast::ast::Program<'_>) -> HashSe
         ) {
             let outer = self.names.clone();
             let mode = self.mode;
-            self.mode = self.mode.for_body(&function.body);
-            self.mask(&function.params, Some(&function.body));
+            let body = match &function.body {
+                oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => Some(body.as_ref()),
+                _ => None,
+            };
+            if let Some(body) = body {
+                self.mode = self.mode.for_body(body);
+            }
+            self.mask(&function.params, body);
             walk::walk_arrow_function_expression(self, function);
             self.names = outer;
             self.mode = mode;
@@ -582,7 +594,13 @@ impl Transports {
                                 function.generator,
                             ),
                             Expression::ArrowFunctionExpression(function) => {
-                                (&function.params, Some(&function.body), None, false)
+                                let body = match &function.body {
+                                    oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                                        Some(body.as_ref())
+                                    }
+                                    _ => None,
+                                };
+                                (&function.params, body, None, false)
                             }
                             _ => return,
                         };
@@ -659,7 +677,7 @@ impl Transports {
                                 .filter(|name| !self.shadowed.contains(*name))
                                 .map(str::to_string);
                             self.exports
-                                .entry(name.to_string())
+                                .entry(name.as_str().unwrap_or_default().to_string())
                                 .and_modify(|previous| {
                                     if *previous != local {
                                         *previous = None;

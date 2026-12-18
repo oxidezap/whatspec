@@ -124,7 +124,7 @@ fn collect_hoisted(stmts: &[oxc_ast::ast::Statement], out: &mut HashSet<String>)
         match stmt {
             S::FunctionDeclaration(d) => {
                 if let Some(id) = &d.id {
-                    out.insert(id.name.to_string());
+                    out.insert(id.name.as_str().to_string());
                 }
             }
             // ONLY `var` hoists to the function. A `let`/`const` in a nested block is
@@ -220,8 +220,10 @@ fn collect_target_names(target: &oxc_ast::ast::AssignmentTarget, out: &mut Vec<S
     }
     match pattern {
         P::ArrayAssignmentTarget(a) => {
-            for el in a.elements.iter().flatten() {
-                maybe_default(el, out);
+            for el in &a.elements {
+                if let Some(d) = el.as_assignment_target_maybe_default() {
+                    maybe_default(d, out);
+                }
             }
             if let Some(rest) = &a.rest {
                 collect_target_names(&rest.target, out);
@@ -258,7 +260,7 @@ fn collect_lexical(stmts: &[oxc_ast::ast::Statement], out: &mut HashSet<String>)
             // `class e {}` binds lexically over its whole scope exactly as `let` does.
             S::ClassDeclaration(c) => {
                 if let Some(id) = &c.id {
-                    out.insert(id.name.to_string());
+                    out.insert(id.name.as_str().to_string());
                 }
             }
             // `class e {}` binds lexically over its whole scope exactly as `let` does.
@@ -271,7 +273,7 @@ fn collect_lexical(stmts: &[oxc_ast::ast::Statement], out: &mut HashSet<String>)
 fn collect_declared(d: &oxc_ast::ast::VariableDeclaration, out: &mut HashSet<String>) {
     for decl in &d.declarations {
         for id in decl.id.get_binding_identifiers() {
-            out.insert(id.name.to_string());
+            out.insert(id.name.as_str().to_string());
         }
     }
 }
@@ -338,7 +340,7 @@ fn resolve_pending(r: &mut NamedResolver) {
 pub fn resolve_named_enum(module_slice: &str, module: &str, name: &str) -> Option<InternalEnumDef> {
     let alloc = Allocator::default();
     let ret = parse_cjs(&alloc, module_slice);
-    if ret.panicked {
+    if ret.fatal_error {
         return None;
     }
     let mut r = NamedResolver::new();
@@ -420,7 +422,7 @@ fn is_protocol_enum_module(module: &str) -> bool {
 fn extract_plain_object_enums(slice: &str, module: &str) -> Vec<InternalEnumDef> {
     let alloc = Allocator::default();
     let ret = parse_cjs(&alloc, slice);
-    if ret.panicked {
+    if ret.fatal_error {
         return Vec::new();
     }
     let mut r = NamedResolver::new();
@@ -797,7 +799,7 @@ impl<'a> Visit<'a> for NamedResolver {
         if let Some(id) = &f.id
             && self.locals.contains_key(id.name.as_str())
         {
-            hoisted.insert(id.name.to_string());
+            hoisted.insert(id.name.as_str().to_string());
         }
         if let Some(body) = &f.body {
             let mut declared = HashSet::new();
@@ -939,8 +941,12 @@ impl<'a> Visit<'a> for NamedResolver {
         // block visitor never sees them either.
         let mut hoisted = param_names(&f.params);
         let mut declared = HashSet::new();
-        collect_lexical(&f.body.statements, &mut declared);
-        collect_hoisted(&f.body.statements, &mut declared);
+        let statements: &[oxc_ast::ast::Statement] = match &f.body {
+            oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => &body.statements,
+            _ => &[],
+        };
+        collect_lexical(statements, &mut declared);
+        collect_hoisted(statements, &mut declared);
         // Same two-way filter the function body uses: an enum local OR a factory
         // parameter, the latter because a receiver name is never an enum.
         hoisted.extend(
@@ -962,15 +968,18 @@ impl<'a> Visit<'a> for NamedResolver {
                 // First write wins, but a SECOND write with a different body means the
                 // module publishes one name for two value sets and this pass cannot say
                 // which a consumer will see. Refusing beats picking.
-                match self.exports.get(prop) {
+                match self.exports.get(prop.as_str().unwrap_or_default()) {
                     Some(prev) if *prev != data => {
-                        self.conflicting.insert(prop.to_string());
+                        self.conflicting
+                            .insert(prop.as_str().unwrap_or_default().to_string());
                     }
                     _ => {
-                        self.exports.entry(prop.to_string()).or_insert(data);
+                        self.exports
+                            .entry(prop.as_str().unwrap_or_default().to_string())
+                            .or_insert(data);
                     }
                 }
-            } else if prop == "exports"
+            } else if prop.as_str() == Some("exports")
                 && let Some(o) = as_object(&a.right)
             {
                 // `X.exports = { Name: <enum|local>, … }` — a named export bag; index
@@ -994,7 +1003,10 @@ impl<'a> Visit<'a> for NamedResolver {
                 // i.OUT = e }` would otherwise export the module-local `e`.
                 && !self.param_shadows(id)
             {
-                self.pending.push((prop.to_string(), id.to_string()));
+                self.pending.push((
+                    prop.as_str().unwrap_or_default().to_string(),
+                    id.to_string(),
+                ));
             }
         } else if a.left.get_identifier_name().is_none() && a.left.as_member_expression().is_none()
         {
@@ -1066,10 +1078,10 @@ impl<'a> Visit<'a> for Collector<'_> {
             && let Some(prop) = m.static_property_name()
         {
             // `obj.exports = …` is the module's default export → name by module.
-            let export_name = if prop == "exports" {
+            let export_name = if prop.as_str() == Some("exports") {
                 self.module.to_string()
             } else {
-                prop.to_string()
+                prop.as_str().unwrap_or_default().to_string()
             };
             if let Some(obj) = collector_enum_object(&a.right, self.module) {
                 if let Some(data) = parse_enum(obj) {
@@ -1077,7 +1089,7 @@ impl<'a> Visit<'a> for Collector<'_> {
                 }
             } else if let Some(id) = as_identifier(&a.right) {
                 self.pending.push((export_name, id.to_string()));
-            } else if prop == "exports" {
+            } else if prop.as_str() == Some("exports") {
                 // `obj.exports = { Name: <enum|local>, … }` — a named bag.
                 if let Some(o) = as_object(&a.right) {
                     self.collect_export_bag(o);
@@ -1181,7 +1193,7 @@ fn enum_key_name(key: &PropertyKey) -> Option<String> {
     if let Some(name) = property_key_name(key) {
         return Some(name.to_string());
     }
-    let PropertyKey::NumericLiteral(n) = key else {
+    let (PropertyKey::StaticNumericLiteral(n) | PropertyKey::NumericLiteral(n)) = key else {
         return None;
     };
     let value = n.value;
@@ -1200,9 +1212,10 @@ fn parse_enum(obj: &ObjectExpression) -> Option<EnumData> {
         };
         let name = enum_key_name(&p.key)?;
         let (k, value) = match &p.value {
-            Expression::StringLiteral(s) => {
-                (EnumValueKind::String, Scalar::Str(s.value.to_string()))
-            }
+            Expression::StringLiteral(s) => (
+                EnumValueKind::String,
+                Scalar::Str(s.value.as_str()?.to_string()),
+            ),
             other => (EnumValueKind::Int, Scalar::Int(wa_oxc::as_int(other)?)),
         };
         match kind {

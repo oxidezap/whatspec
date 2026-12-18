@@ -31,7 +31,7 @@ struct Locals {
 }
 impl<'a> Visit<'a> for Locals {
     fn visit_binding_identifier(&mut self, id: &BindingIdentifier<'a>) {
-        *self.names.entry(id.name.to_string()).or_default() += 1;
+        *self.names.entry(id.name.as_str().to_string()).or_default() += 1;
     }
     fn visit_function(&mut self, f: &Function<'a>, _: ScopeFlags) {
         // A declaration binds its name here, but its parameters/body belong to itself.
@@ -135,7 +135,11 @@ impl<'a> Visit<'a> for Collector<'_> {
         self.frames.pop();
     }
     fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {
-        self.enter(f.span.start, &f.params, Some(&f.body));
+        let body = match &f.body {
+            ArrowFunctionBody::FunctionBody(body) => Some(body.as_ref()),
+            _ => None,
+        };
+        self.enter(f.span.start, &f.params, body);
         walk::walk_arrow_function_expression(self, f);
         self.frames.pop();
     }

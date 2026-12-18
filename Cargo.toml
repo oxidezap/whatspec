@@ -41,15 +41,15 @@ anyhow = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = "0.4"
 # Pure-Rust xz decoder with an explicit dictionary-memory limit.
-lzma-rust2 = { version = "0.20", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 
 # oxc (native JS parsing/AST) — tooling crates only, never the WASM build.
-oxc_allocator = "0.133"
-oxc_ast = "0.133"
-oxc_ast_visit = "0.133"
-oxc_parser = "0.133"
-oxc_span = "0.133"
-oxc_syntax = "0.133"
+oxc_allocator = "0.163"
+oxc_ast = "0.163"
+oxc_ast_visit = "0.163"
+oxc_parser = "0.163"
+oxc_span = "0.163"
+oxc_syntax = "0.163"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -93,7 +93,7 @@ impl<'a> Visit<'a> for Identifiers {
 fn canonical(source: &str) -> Result<String, String> {
     let allocator = Allocator::default();
     let parsed = parse_cjs(&allocator, source);
-    if !parsed.errors.is_empty() || parsed.panicked {
+    if !parsed.diagnostics.is_empty() || parsed.fatal_error {
         return Err("batch parser recovery is forbidden".into());
     }
     let mut ids = Identifiers::default();
@@ -209,10 +209,13 @@ fn operation_enum(source: &str) -> Result<(i32, i32, String), String> {
                         && let Some(value) = wa_oxc::as_int(&property.value)
                         && let Ok(value) = i32::try_from(value)
                     {
-                        if property.computed
-                            || property.method
-                            || property.kind != PropertyKind::Init
-                            || fields.insert(key.to_string(), value).is_some()
+                        if property.key.is_computed()
+                            || fields
+                                .insert(
+                                    key.as_js_str().as_str().unwrap_or_default().to_string(),
+                                    value,
+                                )
+                                .is_some()
                         {
                             unsupported = true;
                         }

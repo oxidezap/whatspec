@@ -76,7 +76,7 @@ fn inventory(source: &str) -> Result<Value> {
     let a = Allocator::default();
     let parsed = Parser::new(&a, source, SourceType::cjs()).parse();
     ensure!(
-        !parsed.panicked && parsed.errors.is_empty(),
+        !parsed.fatal_error && parsed.diagnostics.is_empty(),
         "module parse failed"
     );
     let mut v = Inventory {

@@ -91,7 +91,7 @@ pub fn assignment_target_name<'b, 'a>(t: &'b AssignmentTarget<'a>) -> Option<&'b
 /// String value, if `e` is a string literal.
 pub fn as_string_lit<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b str> {
     match e {
-        Expression::StringLiteral(s) => Some(s.value.as_str()),
+        Expression::StringLiteral(s) => Some(s.value.as_str()?),
         _ => None,
     }
 }
@@ -108,7 +108,7 @@ pub fn as_call<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b CallExpression<'a>> 
 /// (`obj.prop`). Computed/private members return `None`.
 pub fn as_member<'b, 'a>(e: &'b Expression<'a>) -> Option<(&'b Expression<'a>, &'b str)> {
     let m = e.as_member_expression()?;
-    let prop = m.static_property_name()?;
+    let prop = m.static_property_name()?.as_str()?;
     Some((m.object(), prop))
 }
 
@@ -140,7 +140,7 @@ pub fn as_object<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b ObjectExpression<'
 pub fn property_key_name<'b, 'a>(key: &'b PropertyKey<'a>) -> Option<&'b str> {
     match key {
         PropertyKey::StaticIdentifier(k) => Some(k.name.as_str()),
-        PropertyKey::StringLiteral(k) => Some(k.value.as_str()),
+        PropertyKey::StringLiteral(k) => Some(k.value.as_str()?),
         _ => None,
     }
 }
@@ -419,7 +419,7 @@ mod tests {
             &allocator,
             "(function(parameter){var direct;{let block;var hoisted;}function nested(inner){var hidden;}const root=0;for(let iteration of values){var loop;}});",
         );
-        assert!(parsed.errors.is_empty());
+        assert!(parsed.diagnostics.is_empty());
         let Statement::ExpressionStatement(statement) = &parsed.program.body[0] else {
             panic!("function expression")
         };

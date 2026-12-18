@@ -1581,9 +1581,11 @@ fn scan_local_cascade(
             let mut result = None;
             for property in &object.properties {
                 if let oxc_ast::ast::ObjectPropertyKind::ObjectProperty(property) = property {
-                    match property.key.static_name().as_deref() {
-                        Some("name") => tag = as_string_lit(&property.value),
-                        Some("value") => {
+                    match property.key.static_name() {
+                        Some(name) if name.as_js_str().as_str() == Some("name") => {
+                            tag = as_string_lit(&property.value)
+                        }
+                        Some(name) if name.as_js_str().as_str() == Some("value") => {
                             result = value_member(&property.value)
                                 .filter(|(_, property)| *property == "value")
                                 .map(|(name, _)| name)
@@ -2357,7 +2359,10 @@ fn push_export(a: &oxc_ast::ast::AssignmentExpression, out: &mut Vec<(String, St
         && let Some(export) = m.static_property_name()
         && let Some(local) = as_identifier(&a.right)
     {
-        out.push((export.to_string(), local.to_string()));
+        out.push((
+            export.as_str().unwrap_or_default().to_string(),
+            local.to_string(),
+        ));
     }
 }
 

@@ -37,7 +37,7 @@ pub fn extract(source: &str, version: &str) -> Result<AppstateValidationIr, Stri
     }
     let allocator = Allocator::default();
     let parsed = parse_cjs(&allocator, original);
-    if !parsed.errors.is_empty() || parsed.panicked {
+    if !parsed.diagnostics.is_empty() || parsed.fatal_error {
         return Err("validation module parse error".into());
     }
     #[derive(Default)]
@@ -46,7 +46,7 @@ pub fn extract(source: &str, version: &str) -> Result<AppstateValidationIr, Stri
     }
     impl<'a> Visit<'a> for Strings {
         fn visit_string_literal(&mut self, literal: &StringLiteral<'a>) {
-            self.unsupported |= literal.lone_surrogates;
+            self.unsupported |= literal.value.has_lone_surrogate();
         }
     }
     let mut strings = Strings::default();
@@ -406,7 +406,7 @@ impl Lower {
                 }
             }
             Expression::StringLiteral(s) => E::String {
-                value: s.value.to_string(),
+                value: s.value.as_str().unwrap_or_default().to_string(),
             },
             Expression::UnaryExpression(u)
                 if u.operator == U::Void
@@ -564,10 +564,17 @@ impl Lower {
                     let ObjectPropertyKind::ObjectProperty(p) = p else {
                         return Err("object spread".into());
                     };
-                    if p.computed || p.method || p.kind != PropertyKind::Init {
+                    if p.key.is_computed() {
                         return Err("unsupported object property".into());
                     }
-                    let key = p.key.static_name().ok_or("dynamic object key")?.to_string();
+                    let key = p
+                        .key
+                        .static_name()
+                        .ok_or("dynamic object key")?
+                        .as_js_str()
+                        .as_str()
+                        .ok_or("dynamic object key")?
+                        .to_string();
                     if matches!(key.as_str(), "__proto__" | "toString" | "valueOf") {
                         return Err("prototype-setting or coercion-override object properties are not qualified".into());
                     }

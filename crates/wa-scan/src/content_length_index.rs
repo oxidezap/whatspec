@@ -138,7 +138,7 @@ pub(crate) fn build_pass(defs: &[ModuleDefinition], source: &str) -> ContentLeng
 fn collect_module(slice: &str) -> Vec<(String, String, u32)> {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, slice);
-    if ret.panicked {
+    if ret.fatal_error {
         return Vec::new();
     }
     let mut collector = Collector {

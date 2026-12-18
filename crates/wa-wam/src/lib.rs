@@ -629,12 +629,14 @@ fn parse_extra_private_stats(slice: &str, module: &str) -> Option<Vec<WamPrivate
                 && let Some(key) = m.static_property_name()
             {
                 if let Some(v) = as_int(&a.right) {
-                    self.ids.insert(key.to_string(), v);
+                    self.ids
+                        .insert(key.as_str().unwrap_or_default().to_string(), v);
                 } else if let Some(days) = as_object(&a.right)
                     .and_then(|o| wa_oxc::obj_prop(o, "rotationPeriodDays"))
                     .and_then(as_int)
                 {
-                    self.periods.insert(key.to_string(), days);
+                    self.periods
+                        .insert(key.as_str().unwrap_or_default().to_string(), days);
                 }
             }
             walk::walk_assignment_expression(self, a);
@@ -688,9 +690,13 @@ fn parse_constants(slice: &str, module: &str) -> Vec<WamConstant> {
                 && let Some(name) = m.static_property_name()
             {
                 if let Some(v) = as_int(&a.right) {
-                    self.direct.push((name.to_string(), v));
+                    self.direct
+                        .push((name.as_str().unwrap_or_default().to_string(), v));
                 } else if let Some(id) = wa_oxc::as_identifier(&a.right) {
-                    self.exports.push((name.to_string(), id.to_string()));
+                    self.exports.push((
+                        name.as_str().unwrap_or_default().to_string(),
+                        id.to_string(),
+                    ));
                 }
             }
             walk::walk_assignment_expression(self, a);
@@ -800,9 +806,13 @@ fn parse_events(slice: &str, module: &str) -> Vec<(Option<String>, WamEvent)> {
                 && let Some(export) = m.static_property_name()
             {
                 if let Some(span) = define_events_span(&a.right) {
-                    self.by_span.insert(span, export.to_string());
+                    self.by_span
+                        .insert(span, export.as_str().unwrap_or_default().to_string());
                 } else if let Some(id) = wa_oxc::as_identifier(&a.right) {
-                    self.pending.push((export.to_string(), id.to_string()));
+                    self.pending.push((
+                        export.as_str().unwrap_or_default().to_string(),
+                        id.to_string(),
+                    ));
                 }
             }
             walk::walk_assignment_expression(self, a);
@@ -1047,10 +1057,14 @@ fn parse_enum(slice: &str, module: &str) -> Option<WamEnum> {
             {
                 if let Some(obj) = frozen_object(&a.right) {
                     if let Some(vars) = parse_enum_variants(obj) {
-                        self.named.push((prop.to_string(), vars));
+                        self.named
+                            .push((prop.as_str().unwrap_or_default().to_string(), vars));
                     }
                 } else if let Some(id) = wa_oxc::as_identifier(&a.right) {
-                    self.pending.push((prop.to_string(), id.to_string()));
+                    self.pending.push((
+                        prop.as_str().unwrap_or_default().to_string(),
+                        id.to_string(),
+                    ));
                 }
             }
             walk::walk_assignment_expression(self, a);

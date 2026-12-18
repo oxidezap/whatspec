@@ -130,7 +130,7 @@ impl<'a> Visit<'a> for Collector {
         {
             self.exports.push(Export {
                 object: object.to_string(),
-                name: prop.to_string(),
+                name: prop.as_str().unwrap_or_default().to_string(),
                 local: id.to_string(),
             });
         }

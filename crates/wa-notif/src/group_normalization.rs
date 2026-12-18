@@ -140,14 +140,17 @@ impl Eval<'_> {
                     let ObjectPropertyKind::ObjectProperty(p) = property else {
                         return Err("spread in normalization".into());
                     };
-                    if p.computed {
+                    if p.key.is_computed() {
                         return Err("computed normalization key".into());
                     }
                     let key = p
                         .key
                         .static_name()
                         .ok_or("computed normalization key")?
-                        .into_owned();
+                        .as_js_str()
+                        .as_str()
+                        .ok_or("computed normalization key")?
+                        .to_string();
                     if key == "__proto__" {
                         return Err("custom object prototype".into());
                     }
@@ -372,10 +375,9 @@ fn validate_expression(
                     return Err("spread in unlink grammar".into());
                 };
                 let key = property.key.static_name().ok_or("nonliteral object key")?;
-                if property.computed
-                    || property.method
+                if property.key.is_computed()
                     || key == "__proto__"
-                    || !keys.insert(key.to_string())
+                    || !keys.insert(key.as_js_str().as_str().unwrap_or_default().to_string())
                 {
                     return Err("unqualified object property".into());
                 }
@@ -459,21 +461,21 @@ fn valid_groups(call: &oxc_ast::ast::CallExpression<'_>) -> bool {
         let ObjectPropertyKind::ObjectProperty(p) = property else {
             return false;
         };
-        if p.computed {
+        if p.key.is_computed() {
             return false;
         }
         let Some(key) = p.key.static_name() else {
             return false;
         };
-        if key.as_ref() != ["id", "subject", "subjectTime"][index] {
+        if key.as_js_str().as_str() != Some(["id", "subject", "subjectTime"][index]) {
             return false;
         }
-        if !keys.insert(key.to_string()) {
+        if !keys.insert(key.as_js_str().as_str().unwrap_or_default().to_string()) {
             return false;
         }
         let mut value = &p.value;
-        let (method, attribute) = match key.as_ref() {
-            "id" => {
+        let (method, attribute) = match key.as_js_str().as_str() {
+            Some("id") => {
                 let Some(convert) = as_call(value) else {
                     return false;
                 };
@@ -500,8 +502,8 @@ fn valid_groups(call: &oxc_ast::ast::CallExpression<'_>) -> bool {
                 value = arg;
                 ("attrGroupJid", "jid")
             }
-            "subject" => ("attrString", "subject"),
-            "subjectTime" => ("attrInt", "s_t"),
+            Some("subject") => ("attrString", "subject"),
+            Some("subjectTime") => ("attrInt", "s_t"),
             _ => return false,
         };
         let Some(read) = as_call(value) else {
@@ -535,7 +537,7 @@ pub fn extract_unlink(slices: &HashMap<&str, &str>) -> Result<GroupUnlinkContrac
         .ok_or("missing group handler")?;
     let alloc = Allocator::default();
     let parsed = wa_oxc::parse_cjs(&alloc, source);
-    if parsed.panicked || !parsed.errors.is_empty() {
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
         return Err("invalid group module".into());
     }
     crate::group_qualification::validate_providers(slices)?;
@@ -676,7 +678,8 @@ fn evaluate(f: &Function<'_>, slices: &HashMap<&str, &str>) -> Result<GroupUnlin
                 if let ObjectPropertyKind::ObjectProperty(p) = p
                     && let Some(key) = p.key.static_name()
                 {
-                    self.values.insert(key.into_owned());
+                    self.values
+                        .insert(key.as_js_str().as_str().unwrap_or_default().to_string());
                 }
             }
             walk::walk_object_expression(self, obj);

@@ -276,7 +276,7 @@ impl<'a> Visit<'a> for SiteVisitor<'_> {
             let declared_in = binding_name(&base).and_then(|n| self.resolve(n));
             self.writes.push(RawWrite {
                 binding: base,
-                field: Some(field.to_string()),
+                field: Some(field.as_str().unwrap_or_default().to_string()),
                 value,
                 start: a.span.start,
                 scope: self.scope_chain(),
@@ -409,6 +409,22 @@ fn read_argument(
                         }
                     }
                 }
+                ObjectPropertyKind::MethodProperty(p) => match wa_oxc::property_key_name(&p.key) {
+                    Some(name) => {
+                        for (previous_name, _, previous_value) in fields.iter_mut() {
+                            if previous_name == name {
+                                *previous_value = None;
+                            }
+                        }
+                        fields.push((name.to_string(), WamFieldWrite::Constructor, None));
+                    }
+                    None => {
+                        for (_, _, value) in fields.iter_mut() {
+                            *value = None;
+                        }
+                        *partial = true;
+                    }
+                },
                 // Preserve order: later explicit properties re-establish values.
                 ObjectPropertyKind::SpreadProperty(_) => {
                     for (_, _, value) in fields.iter_mut() {
@@ -569,10 +585,11 @@ fn binding_key_expr(e: &Expression, function: u32, owner: u32) -> Option<Binding
 }
 
 /// `this.$2` → `$2`; anything whose object is not `this` → `None`.
-fn this_property<'b, 'a>(m: &'b oxc_ast::ast::MemberExpression<'a>) -> Option<&'b str> {
+fn this_property<'a>(m: &oxc_ast::ast::MemberExpression<'a>) -> Option<&'a str> {
     matches!(m.object(), Expression::ThisExpression(_))
         .then(|| m.static_property_name())
         .flatten()
+        .and_then(|name| name.as_str())
 }
 
 /// The value a site writes, when it is fixed at extraction time. A runtime expression

@@ -225,7 +225,7 @@ impl<'a> ConstResolver<'a> {
 fn const_string_map(slice: &str, export: &str) -> Option<ConstMap> {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, slice);
-    if ret.panicked {
+    if ret.fatal_error {
         return None;
     }
     let mut collector = ConstCollector {
@@ -339,7 +339,10 @@ impl<'a> Visit<'a> for ConstCollector {
                 .map(Export::Inline)
                 .or_else(|| as_identifier(&a.right).map(|id| Export::Local(id.to_string())));
             if let Some(export) = found {
-                match self.exports.entry(prop.to_string()) {
+                match self
+                    .exports
+                    .entry(prop.as_str().unwrap_or_default().to_string())
+                {
                     std::collections::hash_map::Entry::Vacant(e) => {
                         e.insert(Some(export));
                     }
@@ -391,7 +394,7 @@ pub(crate) fn extract_actions(
 ) -> Option<Vec<NotifActionDef>> {
     let alloc = Allocator::default();
     let ret = wa_oxc::parse_cjs(&alloc, handler_slice);
-    if ret.panicked {
+    if ret.fatal_error {
         return None;
     }
     // Arms routinely delegate the bulk of their shape to a module-local helper
@@ -1228,7 +1231,11 @@ impl<'a> Visit<'a> for SwitchFinder<'_, 'a> {
             bindings: parameter_bindings(&function.params),
             constraints: Default::default(),
         };
-        nested.visit_function_body(&function.body);
+        match (function.get_function_body(), function.get_expression()) {
+            (Some(body), _) => nested.visit_function_body(body),
+            (None, Some(expression)) => nested.visit_expression(expression),
+            _ => {}
+        }
         if let Some(best) = nested.best {
             self.consider_other(best);
         }
@@ -2129,6 +2136,10 @@ fn arm_result_shapes_in<'b, 'a>(
 /// expression-bodied arrow (`p => userJidToUserWid(p.attrUserJid("jid"))`), whose body
 /// oxc stores as a lone `ExpressionStatement` rather than a `return`.
 fn fn_result_shapes<'b, 'a>(e: &'b Expression<'a>, base: &Scope<'b, 'a>) -> Vec<Shape<'b, 'a>> {
+    let mut e = e;
+    while let Expression::ParenthesizedExpression(p) = e {
+        e = &p.expression;
+    }
     if let Expression::ArrowFunctionExpression(arrow) = e
         && let Some(expr) = arrow.get_expression()
     {
@@ -2731,7 +2742,7 @@ fn expand_helper(
     let alloc = Allocator::default();
     let wrapped = apply_args(fn_src, arg_srcs);
     let ret = wa_oxc::parse_cjs(&alloc, &wrapped);
-    if ret.panicked {
+    if ret.fatal_error {
         return Vec::new();
     }
     let Some(func) = ret.program.body.iter().find_map(|s| match s {
@@ -2891,7 +2902,7 @@ fn inline_local(fn_src: &str, arg_srcs: &[String], def: &mut BranchFold, ctx: &A
     // resolves its parameter to nothing without this, and the field is lost.
     let wrapped = apply_args(fn_src, arg_srcs);
     let ret = wa_oxc::parse_cjs(&alloc, &wrapped);
-    if ret.panicked {
+    if ret.fatal_error {
         return;
     }
     let Some(func) = ret.program.body.iter().find_map(|s| match s {
@@ -3036,7 +3047,9 @@ fn function_body_of<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b [Statement<'a>]
     match e {
         Expression::ParenthesizedExpression(p) => function_body_of(&p.expression),
         Expression::FunctionExpression(f) => f.body.as_ref().map(|b| b.statements.as_slice()),
-        Expression::ArrowFunctionExpression(f) => Some(f.body.statements.as_slice()),
+        Expression::ArrowFunctionExpression(f) => {
+            f.get_function_body().map(|body| body.statements.as_slice())
+        }
         _ => None,
     }
 }
@@ -3187,7 +3200,7 @@ fn fold_object<'b, 'a>(
 fn const_value(e: &Expression) -> Option<NotifConstValue> {
     match e {
         Expression::BooleanLiteral(b) => Some(NotifConstValue::Bool(b.value)),
-        Expression::StringLiteral(s) => Some(NotifConstValue::Str(s.value.to_string())),
+        Expression::StringLiteral(s) => Some(NotifConstValue::Str(s.value.as_str()?.to_string())),
         // The minifier writes booleans as `!0` / `!1`.
         Expression::UnaryExpression(u) if u.operator == oxc_ast::ast::UnaryOperator::LogicalNot => {
             as_int(&u.argument).map(|n| NotifConstValue::Bool(n == 0))
@@ -3807,7 +3820,7 @@ fn collect_named_callback_fields(
     let alloc = Allocator::default();
     let wrapped = format!("({fn_src})");
     let ret = wa_oxc::parse_cjs(&alloc, &wrapped);
-    if ret.panicked {
+    if ret.fatal_error {
         return;
     }
     let Some(func) = ret.program.body.iter().find_map(|s| match s {
@@ -4053,7 +4066,7 @@ impl<'a> Visit<'a> for WriteNames<'_> {
                 let allocator = Allocator::default();
                 let wrapped = format!("({source})();");
                 let parsed = wa_oxc::parse_cjs(&allocator, &wrapped);
-                if parsed.errors.is_empty() {
+                if parsed.diagnostics.is_empty() {
                     self.visit_program(&parsed.program);
                 }
                 self.visiting.remove(name);
@@ -4073,7 +4086,7 @@ impl<'a> Visit<'a> for WriteNames<'_> {
                 function.generator,
             ),
             Expression::ArrowFunctionExpression(function) => {
-                (&function.params, Some(&function.body), None, false)
+                (&function.params, function.get_function_body(), None, false)
             }
             _ => return,
         };
@@ -4332,7 +4345,7 @@ fn extract_scoped_action_arm(
     source.push_str("});");
     let allocator = Allocator::default();
     let parsed = wa_oxc::parse_cjs(&allocator, &source);
-    if parsed.panicked || !parsed.errors.is_empty() {
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
         return extract_action_arm(wire_tag, run, ctx);
     }
     let [Statement::ExpressionStatement(statement)] = parsed.program.body.as_slice() else {

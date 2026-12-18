@@ -320,7 +320,7 @@ impl<'a> Visit<'a> for FragmentVisitor<'_> {
             && prop.starts_with("merge")
             && prop.contains("Mixin")
         {
-            self.merge_fn = Some(prop.to_string());
+            self.merge_fn = Some(prop.as_str().unwrap_or_default().to_string());
         }
         walk::walk_assignment_expression(self, assign);
     }

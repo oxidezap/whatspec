@@ -245,8 +245,11 @@ impl Lower {
                         .key
                         .static_name()
                         .ok_or("dynamic envelope key")?
-                        .into_owned();
-                    if name == "__proto__" || p.computed {
+                        .as_js_str()
+                        .as_str()
+                        .ok_or("dynamic envelope key")?
+                        .to_string();
+                    if name == "__proto__" || p.key.is_computed() {
                         return Err("prototype setter or computed envelope key".into());
                     }
                     if !keys.insert(name.clone()) {
@@ -891,7 +894,7 @@ pub fn extract_group_envelope(
         .ok_or("missing group handler")?;
     let allocator = Allocator::default();
     let parsed = wa_oxc::parse_cjs(&allocator, source);
-    if parsed.panicked || !parsed.errors.is_empty() {
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
         return Err("invalid group module".into());
     }
     crate::group_qualification::validate_providers(slices)?;
