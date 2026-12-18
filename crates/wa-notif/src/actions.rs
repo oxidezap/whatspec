@@ -4427,10 +4427,7 @@ mod tests {
     #[test]
     fn expression_bodied_iife_arrow_writes_are_collected() {
         let allocator = oxc_allocator::Allocator::default();
-        let parsed = wa_oxc::parse_cjs(
-            &allocator,
-            r#"var x = child.attrString("jid"); (() => x = changed)(); return {id: x}"#,
-        );
+        let parsed = wa_oxc::parse_cjs(&allocator, r#"(() => x = changed)();"#);
         let mut writes = WriteNames::default();
         writes.visit_program(&parsed.program);
         assert!(
